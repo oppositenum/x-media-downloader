@@ -5,6 +5,7 @@ const state = {
   library: [],
   settings: { out_dir: "", quality: "best", proxy: "system", proxy_label: "" },
   playing: null,
+  hg: { source: "huangguo", query: "", page: 1, pages: 1, items: [], picked: new Set() },
 };
 
 function fmtBytes(n) {
@@ -174,10 +175,11 @@ function renderLibrary() {
     const el = document.createElement("article");
     el.className = "card";
     const thumb = item.thumb
-      ? `style="background-image:url('${escapeAttr(item.thumb)}')"`
+      ? `<img alt="" src="${escapeAttr(item.thumb)}" />`
       : "";
     el.innerHTML = `
-      <div class="thumb" ${thumb} data-play="${escapeAttr(item.filename)}">
+      <div class="thumb" data-play="${escapeAttr(item.filename)}">
+        ${thumb}
         <span class="play-dot"></span>
         <span class="chip">${escapeHtml(fmtDur(item.duration) || item.quality || "视频")}</span>
       </div>
@@ -261,12 +263,96 @@ function connectEvents() {
   };
 }
 
+function keywordSearchQuery(text) {
+  const raw = (text || "").trim();
+  if (!raw || raw.includes("\n")) return null;
+  if (/huangguoai\.com\/search\/(?:video|post)\//i.test(raw)) return { source: "huangguo", query: raw };
+  if (/eve568\.com\/v\/(?:[\w-]+\/)?search/i.test(raw)) return { source: "eve568", query: raw };
+  if (/^https?:\/\//i.test(raw)) return null;
+  if (/^\d{6,}$/.test(raw)) return null;
+  const source = ($("searchSource") && $("searchSource").value) || "huangguo";
+  return { source, query: raw };
+}
+
+function renderHgSearch() {
+  const box = $("hgSearch");
+  const list = $("hgResults");
+  const hg = state.hg;
+  if (!hg.items.length && !hg.query) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const label = hg.source === "eve568" ? "eve568" : "黄果";
+  $("hgSearchTitle").textContent = hg.query ? `${label}「${hg.query}」` : `${label}搜索`;
+  $("hgSearchMeta").textContent = hg.items.length ? `本页 ${hg.items.length} 部，已选 ${hg.picked.size}` : "没有结果";
+  $("hgPage").textContent = `${hg.page} / ${hg.pages}`;
+  $("hgPrev").disabled = hg.page <= 1;
+  $("hgNext").disabled = hg.page >= hg.pages;
+  $("hgDownload").disabled = hg.picked.size === 0;
+  const action = hg.source === "huangguo" ? "下载所选全集" : "下载所选";
+  $("hgDownload").textContent = hg.picked.size ? `${action}（${hg.picked.size}）` : action;
+  list.innerHTML = "";
+  for (const item of hg.items) {
+    const el = document.createElement("label");
+    el.className = `hg-card${hg.picked.has(item.url) ? " picked" : ""}`;
+    const cover = !item.cover
+      ? ""
+      : hg.source === "huangguo"
+        ? `/api/huangguo-cover?url=${encodeURIComponent(item.cover)}`
+        : item.cover;
+    el.innerHTML = `
+      ${cover ? `<img alt="" src="${escapeAttr(cover)}" />` : `<img alt="" />`}
+      ${item.episode ? `<span class="hg-ep">${escapeHtml(item.episode)}</span>` : ""}
+      <input type="checkbox" data-hg-url="${escapeAttr(item.url)}" ${hg.picked.has(item.url) ? "checked" : ""} />
+      <div class="hg-title">${escapeHtml(item.title || item.id)}</div>
+    `;
+    list.appendChild(el);
+  }
+}
+
+async function runHgSearch(query, page, source) {
+  const hint = $("composerHint");
+  const channel = source || state.hg.source || "huangguo";
+  hint.textContent = channel === "eve568" ? "正在搜索 eve568…" : "正在搜索黄果短剧…";
+  hint.classList.remove("ok");
+  state.hg.source = channel;
+  state.hg.query = query;
+  state.hg.page = page || 1;
+  $("hgSearch").hidden = false;
+  const endpoint = channel === "eve568" ? "/api/eve568-search" : "/api/huangguo-search";
+  try {
+    const data = await api(
+      `${endpoint}?q=${encodeURIComponent(query)}&page=${state.hg.page}`
+    );
+    state.hg.source = channel;
+    state.hg.query = data.keyword || query;
+    state.hg.page = data.page || 1;
+    state.hg.pages = data.pages || 1;
+    state.hg.items = data.items || [];
+    hint.textContent = `找到结果，勾选后再下载。共 ${state.hg.pages} 页。`;
+    hint.classList.add("ok");
+    renderHgSearch();
+  } catch (err) {
+    hint.textContent = err.message;
+    state.hg.items = [];
+    renderHgSearch();
+  }
+}
+
 $("download").addEventListener("click", async () => {
   const text = $("urls").value.trim();
   $("composerHint").textContent = "";
   $("composerHint").classList.remove("ok");
   if (!text) {
-    $("composerHint").textContent = "先贴一条链接，或直接贴名字做 eve568 搜索。";
+    $("composerHint").textContent = "先贴一条链接，或直接贴名字做 eve568 搜索。黄果关键词会先列出封面再选。";
+    return;
+  }
+  const picked = keywordSearchQuery(text);
+  if (picked) {
+    state.hg.picked = new Set();
+    state.hg.source = picked.source;
+    await runHgSearch(picked.query, 1, picked.source);
     return;
   }
   $("download").disabled = true;
@@ -277,6 +363,55 @@ $("download").addEventListener("click", async () => {
     $("composerHint").textContent = err.message;
   } finally {
     $("download").disabled = false;
+  }
+});
+
+$("hgResults").addEventListener("change", (ev) => {
+  const box = ev.target.closest("[data-hg-url]");
+  if (!box) return;
+  if (box.checked) state.hg.picked.add(box.dataset.hgUrl);
+  else state.hg.picked.delete(box.dataset.hgUrl);
+  renderHgSearch();
+});
+
+$("hgSelectPage").addEventListener("click", () => {
+  const allPicked = state.hg.items.every((item) => state.hg.picked.has(item.url));
+  for (const item of state.hg.items) {
+    if (allPicked) state.hg.picked.delete(item.url);
+    else state.hg.picked.add(item.url);
+  }
+  renderHgSearch();
+});
+
+$("hgClearPick").addEventListener("click", () => {
+  state.hg.picked = new Set();
+  renderHgSearch();
+});
+
+$("hgPrev").addEventListener("click", () => {
+  if (state.hg.page > 1) runHgSearch(state.hg.query, state.hg.page - 1, state.hg.source);
+});
+
+$("hgNext").addEventListener("click", () => {
+  if (state.hg.page < state.hg.pages) runHgSearch(state.hg.query, state.hg.page + 1, state.hg.source);
+});
+
+$("hgDownload").addEventListener("click", async () => {
+  const urls = [...state.hg.picked];
+  if (!urls.length) return;
+  $("hgDownload").disabled = true;
+  $("composerHint").textContent = "";
+  $("composerHint").classList.remove("ok");
+  try {
+    await api("/api/download", { text: urls.join("\n"), quality: $("quality").value });
+    const note = state.hg.source === "huangguo" ? "每部下载全集" : "按所选条目下载";
+    $("composerHint").textContent = `已加入 ${urls.length} 部，${note}。`;
+    $("composerHint").classList.add("ok");
+    state.hg.picked = new Set();
+    renderHgSearch();
+  } catch (err) {
+    $("composerHint").textContent = err.message;
+    $("hgDownload").disabled = false;
   }
 });
 

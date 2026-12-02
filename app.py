@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import re
 import shutil
 import subprocess
 import sys
@@ -16,7 +17,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any, Optional
-from urllib.parse import unquote, urlparse
+import urllib.parse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import xdl
 
@@ -520,6 +522,8 @@ def run_one(job: dict[str, Any]) -> None:
     try:
         if source.startswith("http") and xdl.is_eve568_play_url(source):
             prepared_list = xdl.prepare_eve568_downloads(source, folder, skip_existing=True)
+        elif source.startswith("http") and xdl.is_huangguo_video_url(source):
+            prepared_list = xdl.prepare_huangguo_episode_downloads(source, folder, skip_existing=True)
         elif source.startswith("http") and xdl.is_archives_url(source):
             prepared_list = xdl.prepare_archive_downloads(source, folder, skip_existing=True)
         elif source.startswith("http") and "video.twimg.com" in source:
@@ -564,7 +568,14 @@ def run_one(job: dict[str, Any]) -> None:
         if prepared.skipped:
             finish_item(job_id, prepared, skipped=True, final=(index == total_items))
             continue
-        if xdl.is_archives_url(prepared.source):
+        if xdl.is_huangguo_video_url(prepared.source):
+            update_job(job_id, stage="刷新播放地址")
+            try:
+                episode = max(1, int(prepared.media_id or "1"))
+            except ValueError:
+                episode = 1
+            prepared.fmt.url = xdl.refresh_huangguo_episode_url(prepared.source, episode)
+        elif xdl.is_archives_url(prepared.source):
             update_job(job_id, stage="刷新播放地址")
             prepared = xdl.refresh_archive_prepared(prepared)
         if xdl.is_eve568_play_url(prepared.source):
@@ -600,6 +611,32 @@ def run_one(job: dict[str, Any]) -> None:
                     referer=prepared.source,
                     refresh_url=lambda src=prepared.source: xdl.refresh_eve568_media_url(src),
                 )
+            elif xdl.is_hls_url(prepared.fmt.url):
+                refresh = None
+                if xdl.is_huangguo_video_url(prepared.source):
+                    try:
+                        episode = max(1, int(prepared.media_id or "1"))
+                    except ValueError:
+                        episode = 1
+                    refresh = lambda src=prepared.source, ep=episode: xdl.refresh_huangguo_episode_url(src, ep)
+                elif xdl.is_huangguo_url(prepared.source):
+                    try:
+                        slot = max(0, int(prepared.media_id or "1") - 1)
+                    except ValueError:
+                        slot = 0
+                    refresh = lambda src=prepared.source, index=slot: xdl.refresh_huangguo_media_url(src, index=index)
+                xdl.download_hls(
+                    prepared.fmt.url,
+                    prepared.dest,
+                    referer=prepared.source if (
+                        xdl.is_archives_url(prepared.source) or xdl.is_huangguo_video_url(prepared.source)
+                    ) else "",
+                    on_progress=on_progress,
+                    should_cancel=lambda: job_cancelled(job_id),
+                    on_stage=lambda s: update_job(job_id, stage=s, status="downloading"),
+                    alt_urls=getattr(prepared, "alt_urls", None),
+                    refresh_url=refresh,
+                )
             else:
                 xdl.download_url(
                     prepared.fmt.url,
@@ -607,7 +644,9 @@ def run_one(job: dict[str, Any]) -> None:
                     on_progress=on_progress,
                     should_cancel=lambda: job_cancelled(job_id),
                     prefer_urllib=True,
-                    referer=prepared.source if xdl.is_archives_url(prepared.source) else "",
+                    referer=prepared.source if (
+                        xdl.is_archives_url(prepared.source) or xdl.is_huangguo_video_url(prepared.source)
+                    ) else "",
                     on_stage=lambda s: update_job(job_id, stage=s, status="downloading"),
                     alt_urls=getattr(prepared, "alt_urls", None),
                 )
@@ -664,14 +703,18 @@ def enqueue(text: str, quality: str) -> list[dict[str, Any]]:
     seen: set[str] = set()
     for item in items:
         batch: list[tuple[str, str]] = [(item, "")]
+        if item.startswith("http") and xdl.is_huangguo_search_url(item):
+            raise ValueError("黄果搜索请在界面里勾选剧集后再下载")
         if item.startswith("http") and xdl.is_eve568_search_url(item):
             batch = xdl.expand_eve568_search_jobs(item)
+        elif item.startswith("http") and xdl.is_huangguo_video_url(item):
+            batch = xdl.expand_huangguo_video_jobs(item)
         for url, subdir in batch:
             if url not in seen:
                 seen.add(url)
                 expanded.append((url, subdir))
     if not expanded:
-        raise ValueError("没有识别到推文链接、ID、archives、eve568 链接或搜索关键词")
+        raise ValueError("没有识别到推文链接、ID、archives、黄果短剧、eve568 链接或搜索关键词")
     created = [new_job(url, quality, subdir=subdir) for url, subdir in expanded]
     return created
 
@@ -736,6 +779,72 @@ class Handler(BaseHTTPRequestHandler):
             return
         log("%s - %s" % (self.address_string(), fmt % args))
 
+    def _eve568_search(self, text: str, page: str) -> None:
+        raw = (text or "").strip()
+        if not raw:
+            status, body, ctype = json_bytes({"ok": False, "error": "先输入关键词或 eve568 搜索链接"}, 400)
+            return self._send(status, body, ctype)
+        try:
+            page_no = max(1, int(page or "1"))
+        except ValueError:
+            page_no = 1
+        if raw.startswith("http") and xdl.is_eve568_search_url(raw):
+            url = xdl.normalize_eve568_search_url(raw)
+            xdl.remember_eve568_creds_from_text(raw)
+        else:
+            url = xdl.eve568_keyword_search_url(raw)
+        try:
+            result = xdl.search_eve568(url, page_no)
+        except Exception as err:
+            status, body, ctype = json_bytes({"ok": False, "error": str(err)}, 502)
+            return self._send(status, body, ctype)
+        status, body, ctype = json_bytes({"ok": True, **result})
+        return self._send(status, body, ctype)
+
+    def _huangguo_search(self, text: str, page: str) -> None:
+        raw = (text or "").strip()
+        if not raw:
+            status, body, ctype = json_bytes({"ok": False, "error": "先输入关键词或搜索链接"}, 400)
+            return self._send(status, body, ctype)
+        try:
+            page_no = max(1, int(page or "1"))
+        except ValueError:
+            page_no = 1
+        if raw.startswith("http") and xdl.is_huangguo_search_url(raw):
+            url = xdl.normalize_huangguo_search_url(raw)
+            if page_no > 1:
+                url = re.sub(r"/\d+/$", "/", url) if re.search(r"/\d+/$", url) else url
+                url = url.rstrip("/") + f"/{page_no}/"
+        else:
+            keyword = urllib.parse.quote(raw, safe="")
+            url = f"https://huangguoai.com/search/video/{keyword}/"
+            if page_no > 1:
+                url += f"{page_no}/"
+        try:
+            result = xdl.search_huangguo(url)
+        except Exception as err:
+            status, body, ctype = json_bytes({"ok": False, "error": str(err)}, 502)
+            return self._send(status, body, ctype)
+        status, body, ctype = json_bytes({"ok": True, **result})
+        return self._send(status, body, ctype)
+
+    def _huangguo_cover(self, src: str) -> None:
+        url = (src or "").strip()
+        parsed = urlparse(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return self._send(400, b"bad cover", "text/plain")
+        try:
+            data = xdl.http_get_bytes_fallback(url, referer="https://huangguoai.com/", timeout=20)
+            image = xdl.decrypt_huangguo_image(data)
+        except Exception:
+            return self._send(404, b"cover failed", "text/plain")
+        kind = "image/jpeg"
+        if image[:8] == b"\x89PNG\r\n\x1a\n":
+            kind = "image/png"
+        elif image[:4] == b"RIFF":
+            kind = "image/webp"
+        return self._send(200, image, kind, {"Cache-Control": "public, max-age=86400"})
+
     def _send(self, status: int, body: bytes, content_type: str, extra: Optional[dict] = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -771,6 +880,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_video(path[len("/media/") :])
         if path.startswith("/thumb/"):
             return self._send_thumb(path[len("/thumb/") :])
+        if path == "/api/huangguo-search":
+            query = parse_qs(parsed.query)
+            text = (query.get("q") or query.get("url") or [""])[0]
+            page = (query.get("page") or ["1"])[0]
+            return self._huangguo_search(text, page)
+        if path == "/api/eve568-search":
+            query = parse_qs(parsed.query)
+            text = (query.get("q") or query.get("url") or [""])[0]
+            page = (query.get("page") or ["1"])[0]
+            return self._eve568_search(text, page)
+        if path.startswith("/api/huangguo-cover"):
+            query = parse_qs(parsed.query)
+            src = (query.get("url") or [""])[0]
+            return self._huangguo_cover(src)
         self._send(404, b"not found", "text/plain")
 
     def do_POST(self) -> None:  # noqa: N802
@@ -778,6 +901,10 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         data = read_json(self)
         try:
+            if path == "/api/huangguo-search":
+                return self._huangguo_search(str(data.get("q") or data.get("url") or ""), str(data.get("page") or "1"))
+            if path == "/api/eve568-search":
+                return self._eve568_search(str(data.get("q") or data.get("url") or ""), str(data.get("page") or "1"))
             if path == "/api/download":
                 quality = (data.get("quality") or settings["quality"] or "best").strip()
                 text = data.get("text") or ""
@@ -939,7 +1066,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
             return
         ctype = content_type or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-        self._send(200, path.read_bytes(), ctype)
+        extra = {"Cache-Control": "no-store"} if path.suffix in {".css", ".js", ".html"} else None
+        self._send(200, path.read_bytes(), ctype, extra)
 
     def _send_thumb(self, name: str) -> None:
         name = Path(unquote(name)).name

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download videos from X / Twitter, Heiliao/Haijiao /archives/, and eve568.
+"""Download videos from X / Twitter, Heiliao/Haijiao /archives/, Huangguo, and eve568.
 
 yt-dlp's guest GraphQL often returns TweetTombstone for NSFW tweets.
 This tool resolves media via the FxTwitter / VxTwitter embed APIs, then
@@ -8,6 +8,10 @@ downloads the chosen MP4 with yt-dlp (or urllib if yt-dlp is missing).
 Archives pages embed AES-128 HLS in DPlayer; those playlists are decrypted
 and remuxed to MP4. Haijiao permanent hosts need a browser TLS fingerprint
 and usually a local proxy (Cloudflare RST on direct connect).
+
+Huangguo (huangguoai.com) archives pages leave the player empty. A POST to
+/api/posts/<id>/playback returns a short-lived AES-128 m3u8. Direct connect
+times out; use a local proxy.
 
 eve568 play pages need a portal login (u/n/s). The API then returns a
 COS-signed MP4 that expires in about 15 minutes.
@@ -61,6 +65,19 @@ HAIJIAO_HOST_RE = re.compile(
     r"(?:^|\.)(?:hjw\d+|hjwang\d+|haijiao(?:wang)?|haijw)\.(?:com|cc|net|app)$",
     re.I,
 )
+HUANGGUO_HOST_RE = re.compile(r"(?:^|\.)huangguoai\.com$", re.I)
+HUANGGUO_VIDEO_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?([a-zA-Z0-9.-]*huangguoai\.com)/video/(\d+)"
+    r"(?:/ep-(\d+))?/?",
+    re.I,
+)
+HUANGGUO_SEARCH_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?([a-zA-Z0-9.-]*huangguoai\.com)/search/(video|post)/([^/?#\s]+)"
+    r"(?:/(\d+))?/?(?:\?[^\s\"'<>]*)?",
+    re.I,
+)
+HUANGGUO_IMAGE_KEY = b"f5d965df75336270"
+HUANGGUO_IMAGE_IV = b"97b60394abc2fbe1"
 EVE568_PLAY_RE = re.compile(
     r"(?:https?://)?(?:www\.)?([a-zA-Z0-9.-]+)/v/"
     r"(adult-long-video|adult-short-video|movie|tv)/play/"
@@ -413,6 +430,58 @@ def is_haijiao_host(host: str) -> bool:
     return bool(HAIJIAO_HOST_RE.search(host))
 
 
+def is_huangguo_host(host: str) -> bool:
+    host = (host or "").strip().lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return bool(HUANGGUO_HOST_RE.search(host))
+
+
+def is_huangguo_url(value: str) -> bool:
+    if not is_archives_url(value or ""):
+        return False
+    host = urllib.parse.urlparse(value if "://" in (value or "") else "https://" + (value or "")).hostname or ""
+    return is_huangguo_host(host)
+
+
+def is_huangguo_video_url(value: str) -> bool:
+    return bool(HUANGGUO_VIDEO_RE.search(value or ""))
+
+
+def is_huangguo_search_url(value: str) -> bool:
+    return bool(HUANGGUO_SEARCH_RE.search(value or ""))
+
+
+def normalize_huangguo_search_url(raw: str) -> str:
+    m = HUANGGUO_SEARCH_RE.search(raw or "")
+    if not m:
+        return (raw or "").strip()
+    host, kind, keyword, page = m.group(1), m.group(2).lower(), m.group(3), m.group(4)
+    keyword = urllib.parse.quote(urllib.parse.unquote(keyword), safe="")
+    path = f"https://{host}/search/{kind}/{keyword}/"
+    if page and page != "1":
+        path += f"{int(page)}/"
+    return path
+
+
+def normalize_huangguo_video_url(raw: str) -> str:
+    m = HUANGGUO_VIDEO_RE.search(raw or "")
+    if not m:
+        return (raw or "").strip()
+    host, video_id, ep = m.group(1), m.group(2), m.group(3)
+    if ep and ep != "1":
+        return f"https://{host}/video/{video_id}/ep-{int(ep)}/"
+    return f"https://{host}/video/{video_id}/"
+
+
+def huangguo_video_parts(page_url: str) -> tuple[str, str, int]:
+    m = HUANGGUO_VIDEO_RE.search(page_url or "")
+    if not m:
+        raise RuntimeError("不是黄果短剧播放页")
+    ep = int(m.group(3) or "1")
+    return m.group(1), m.group(2), ep
+
+
 def is_eve568_host(host: str) -> bool:
     host = (host or "").strip().lower()
     if host.startswith("www."):
@@ -513,8 +582,16 @@ def extract_all_inputs(text: str) -> list[str]:
         add(normalize_eve568_play_url(m.group(0)))
     for m in EVE568_SEARCH_RE.finditer(text or ""):
         add(normalize_eve568_search_url(m.group(0)))
+    for m in HUANGGUO_SEARCH_RE.finditer(text or ""):
+        add(normalize_huangguo_search_url(m.group(0)))
+    for m in HUANGGUO_VIDEO_RE.finditer(text or ""):
+        add(normalize_huangguo_video_url(m.group(0)))
     for m in ARCHIVES_URL_RE.finditer(text or ""):
-        add(normalize_archives_url(m.group(1), m.group(2)))
+        page = normalize_archives_url(m.group(1), m.group(2))
+        if is_huangguo_url(page):
+            parsed = urllib.parse.urlparse(page)
+            page = f"https://{parsed.netloc}{parsed.path}"
+        add(page)
     for m in TWEET_URL_RE.finditer(text or ""):
         add(m.group(1))
     for m in VIDEO_CDN_RE.finditer(text or ""):
@@ -1005,6 +1082,19 @@ def http_get_bytes(url: str, referer: str = "", timeout: float = 30.0) -> bytes:
     raise RuntimeError(f"请求失败: {url} ({last_err})")
 
 
+def http_get_bytes_fallback(url: str, referer: str = "", timeout: float = 30.0) -> bytes:
+    """Direct first. Huangguo media hosts time out, so fall back to the local proxy."""
+    try:
+        return http_get_bytes(url, referer=referer, timeout=min(timeout, 20.0))
+    except Exception as direct_err:
+        if "HTTP " in str(direct_err):
+            raise
+        try:
+            return http_get_bytes_via_proxy(url, referer=referer, timeout=timeout)
+        except Exception as proxy_err:
+            raise RuntimeError(f"{direct_err}；代理也失败：{proxy_err}") from proxy_err
+
+
 def _browser_get_bytes(
     url: str,
     referer: str = "",
@@ -1051,6 +1141,8 @@ def _browser_get_bytes(
 def fetch_html_bytes(url: str, referer: str = "") -> bytes:
     """Fetch HTML. Haijiao needs Chrome TLS; urllib is enough for Heiliao."""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if is_huangguo_host(host):
+        return http_get_bytes_via_proxy(url, referer=referer or url)
     if not is_haijiao_host(host):
         return http_get_bytes(url, referer=referer or url)
     last_err: Optional[Exception] = None
@@ -1077,6 +1169,81 @@ def fetch_html_bytes(url: str, referer: str = "") -> bytes:
     if not _local_proxy_candidates():
         hint = " 海角永久站通常要翻墙，请在界面填本机代理，例如 http://127.0.0.1:7890。"
     raise RuntimeError(f"海角网页面打不开：{last_err}.{hint}")
+
+
+def http_get_bytes_via_proxy(url: str, referer: str = "", timeout: float = 25.0) -> bytes:
+    """GET through the configured proxy, then local 7890. Huangguo times out direct."""
+    headers = _request_headers(referer or url)
+    last_err: Optional[Exception] = None
+    candidates = _local_proxy_candidates() or [""]
+    for proxy in candidates:
+        handlers = []
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                data = resp.read()
+            if data:
+                return data
+            last_err = RuntimeError("空响应")
+        except Exception as err:
+            last_err = err
+            continue
+    raise RuntimeError(
+        f"黄果页面打不开：{last_err}。直连会超时，请在界面填本机代理，例如 http://127.0.0.1:7890。"
+    )
+
+
+def http_request_json_via_proxy(
+    url: str,
+    method: str = "GET",
+    payload: Optional[dict] = None,
+    headers: Optional[dict] = None,
+    timeout: float = 20.0,
+):
+    req_headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    if headers:
+        req_headers.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers["Content-Type"] = "application/json"
+    last_err: Optional[Exception] = None
+    candidates = _local_proxy_candidates() or [""]
+    for proxy in candidates:
+        handlers = []
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                body = resp.read()
+        except urllib.error.HTTPError as err:
+            text = b""
+            try:
+                text = err.read(240)
+            except Exception:
+                pass
+            raise RuntimeError(f"HTTP {err.code}: {text.decode('utf-8', 'replace') or url}") from err
+        except Exception as err:
+            last_err = err
+            continue
+        if not body:
+            return {}
+        try:
+            return json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError as err:
+            raise RuntimeError(f"接口不是 JSON: {url}") from err
+    raise RuntimeError(
+        f"黄果接口打不开：{last_err}。直连会超时，请在界面填本机代理，例如 http://127.0.0.1:7890。"
+    )
 
 
 def http_get_text(url: str, referer: str = "", timeout: float = 30.0) -> str:
@@ -1112,12 +1279,39 @@ def aes128_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
         raise RuntimeError(f"HLS 密钥长度异常: {len(key)} bytes")
     if len(iv) != 16:
         raise RuntimeError(f"HLS IV 长度异常: {len(iv)} bytes")
+    if len(data) == 0 or len(data) % 16 != 0:
+        raise RuntimeError(f"HLS 密文长度异常: {len(data)} bytes")
     try:
         from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-    except ImportError as err:
-        raise RuntimeError("HLS 解密需要 cryptography：pip3 install cryptography") from err
+    except ImportError:
+        return _aes128_decrypt_openssl(data, key, iv)
     decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
     return _unpad_pkcs7(decryptor.update(data) + decryptor.finalize())
+
+
+def _aes128_decrypt_openssl(data: bytes, key: bytes, iv: bytes) -> bytes:
+    openssl = shutil.which("openssl")
+    if not openssl:
+        raise RuntimeError("HLS 解密需要 openssl，或 pip3 install cryptography")
+    proc = subprocess.run(
+        [
+            openssl,
+            "enc",
+            "-d",
+            "-aes-128-cbc",
+            "-K",
+            key.hex(),
+            "-iv",
+            iv.hex(),
+            "-nopad",
+        ],
+        input=data,
+        capture_output=True,
+    )
+    if proc.returncode != 0 or not proc.stdout:
+        err = proc.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"openssl 解密失败: {err or proc.returncode}")
+    return _unpad_pkcs7(proc.stdout)
 
 
 def parse_m3u8_media(text: str, playlist_url: str) -> dict:
@@ -1195,7 +1389,7 @@ def parse_m3u8_media(text: str, playlist_url: str) -> dict:
 
 
 def resolve_hls_playlist(m3u8_url: str, referer: str = "") -> dict:
-    text = http_get_text(m3u8_url, referer=referer)
+    text = http_get_bytes_fallback(m3u8_url, referer=referer).decode("utf-8", "replace")
     parsed = parse_m3u8_media(text, m3u8_url)
     if parsed["segments"]:
         parsed["playlist_url"] = m3u8_url
@@ -1204,7 +1398,10 @@ def resolve_hls_playlist(m3u8_url: str, referer: str = "") -> dict:
         raise RuntimeError("m3u8 里没有可用分片")
     best = max(parsed["variants"], key=lambda v: (v["bandwidth"], v["url"]))
     child_url = best["url"]
-    child = parse_m3u8_media(http_get_text(child_url, referer=referer), child_url)
+    child = parse_m3u8_media(
+        http_get_bytes_fallback(child_url, referer=referer).decode("utf-8", "replace"),
+        child_url,
+    )
     if not child["segments"]:
         raise RuntimeError("清晰度列表没有可用分片")
     child["playlist_url"] = child_url
@@ -1299,6 +1496,7 @@ def download_hls(
     should_cancel: Optional[CancelFn] = None,
     on_stage: Optional[StageCb] = None,
     alt_urls: Optional[list[str]] = None,
+    refresh_url: Optional[Callable[[], str]] = None,
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     candidates: list[str] = []
@@ -1318,6 +1516,7 @@ def download_hls(
                 on_progress=on_progress,
                 should_cancel=should_cancel,
                 on_stage=on_stage,
+                refresh_url=refresh_url,
             )
             return
         except Cancelled:
@@ -1335,9 +1534,21 @@ def _download_hls_once(
     on_progress: Optional[ProgressCb] = None,
     should_cancel: Optional[CancelFn] = None,
     on_stage: Optional[StageCb] = None,
+    refresh_url: Optional[Callable[[], str]] = None,
 ) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    playlist = resolve_hls_playlist(m3u8_url, referer=referer)
+    playlist_holder = {"url": m3u8_url, "playlist": resolve_hls_playlist(m3u8_url, referer=referer)}
+
+    def reload_playlist() -> None:
+        if not refresh_url:
+            return
+        fresh = refresh_url()
+        if not fresh:
+            return
+        playlist_holder["url"] = fresh
+        playlist_holder["playlist"] = resolve_hls_playlist(fresh, referer=referer)
+
+    playlist = playlist_holder["playlist"]
     segments = playlist["segments"]
     if not segments:
         raise RuntimeError("没有可下载的 HLS 分片")
@@ -1349,8 +1560,17 @@ def _download_hls_once(
     if method == "AES-128":
         if not playlist["key_url"]:
             raise RuntimeError("m3u8 缺少 AES 密钥地址")
-        key = http_get_bytes(playlist["key_url"], referer=referer, timeout=20)
-        if len(key) != 16:
+        try:
+            key = http_get_bytes_fallback(playlist["key_url"], referer=referer, timeout=20)
+        except Exception:
+            reload_playlist()
+            playlist = playlist_holder["playlist"]
+            method = (playlist["method"] or "NONE").upper()
+            iv = playlist["iv"] or b"\x00" * 16
+            segments = playlist["segments"]
+            if method == "AES-128":
+                key = http_get_bytes_fallback(playlist["key_url"], referer=referer, timeout=20)
+        if method == "AES-128" and len(key) != 16:
             raise RuntimeError(f"HLS 密钥无效: {len(key)} bytes")
 
     work = dest.with_suffix(dest.suffix + ".hls")
@@ -1385,9 +1605,11 @@ def _download_hls_once(
             if should_cancel and should_cancel():
                 raise Cancelled("已取消")
             try:
-                data = http_get_bytes(url, referer=referer, timeout=45)
+                current = playlist_holder["playlist"]
+                seg_url = current["segments"][index]["url"] if index < len(current["segments"]) else url
+                data = http_get_bytes_fallback(seg_url, referer=referer, timeout=45)
                 if method == "AES-128":
-                    seg_iv = iv if playlist["iv"] else _parse_hls_iv("", segments[index]["sequence"])
+                    seg_iv = iv if current["iv"] else _parse_hls_iv("", current["segments"][index]["sequence"])
                     data = aes128_decrypt(data, key, seg_iv)
                 if len(data) < 188:
                     raise RuntimeError(f"分片过短 {len(data)} bytes")
@@ -1407,8 +1629,12 @@ def _download_hls_once(
             except Exception as err:
                 last_err = err
                 msg = str(err)
-                if any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410")):
-                    break
+                if any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410")) or "timed out" in msg:
+                    try:
+                        reload_playlist()
+                    except Exception:
+                        if any(code in msg for code in ("HTTP 401", "HTTP 403", "HTTP 404", "HTTP 410")):
+                            break
                 time.sleep(0.35 * (attempt + 1))
         raise RuntimeError(f"分片 {index + 1}/{len(segments)} 下载失败: {last_err}")
 
@@ -1685,6 +1911,8 @@ def fetch_archive_html(page_url: str) -> tuple[str, str]:
 
 
 def fetch_archive_videos(page_url: str) -> list[dict]:
+    if is_huangguo_url(page_url):
+        return fetch_huangguo_videos(page_url)
     final_url, html = fetch_archive_html(page_url)
     items = parse_archive_page(final_url, html)
     for item in items:
@@ -1692,8 +1920,293 @@ def fetch_archive_videos(page_url: str) -> list[dict]:
     return items
 
 
+def _huangguo_origin(page_url: str) -> str:
+    parsed = urllib.parse.urlparse(page_url if "://" in (page_url or "") else "https://" + (page_url or ""))
+    host = parsed.hostname or "huangguoai.com"
+    return f"https://{host}"
+
+
+def fetch_huangguo_playback(page_url: str) -> dict:
+    m = ARCHIVES_URL_RE.search(page_url or "")
+    if not m or not is_huangguo_host(m.group(1)):
+        raise RuntimeError("不是黄果短剧播放页")
+    post_id = m.group(2)
+    origin = _huangguo_origin(page_url)
+    page = f"{origin}/archives/{post_id}/"
+    payload = http_request_json_via_proxy(
+        f"{origin}/api/posts/{post_id}/playback",
+        method="POST",
+        payload={},
+        headers={"Referer": page, "Origin": origin},
+        timeout=20,
+    )
+    if not isinstance(payload, dict) or payload.get("status") != 1:
+        msg = ""
+        if isinstance(payload, dict):
+            msg = str(payload.get("msg") or "")
+        raise RuntimeError(msg or "黄果播放地址无效")
+    data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        raise RuntimeError("黄果播放地址无效")
+    videos = data.get("videos") or []
+    if not isinstance(videos, list) or not videos:
+        raise RuntimeError("这条帖没有视频")
+    return {"page": page, "post_id": post_id, "data": data}
+
+
+def fetch_huangguo_videos(page_url: str) -> list[dict]:
+    playback = fetch_huangguo_playback(page_url)
+    page = playback["page"]
+    post_id = playback["post_id"]
+    data = playback["data"]
+    title = f"huangguo-{post_id}"
+    author = "黄果短剧"
+    desc = title
+    thumb = ""
+    try:
+        html = fetch_html_bytes(page, referer=page).decode("utf-8", "replace")
+        title = _text_from_html(html, r"<h1[^>]*>(.*?)</h1>") or _text_from_html(html, r"<title[^>]*>(.*?)</title>")
+        title = re.sub(r"[-_|].*$", "", title).strip() or f"huangguo-{post_id}"
+        author = _text_from_html(html, r'property="og:site_name"[^>]*content="([^"]+)"') or author
+        thumb = _text_from_html(html, r'property="og:image"[^>]*content="([^"]+)"')
+        desc = _text_from_html(html, r'name="description"[^>]*content="([^"]+)"') or title
+    except Exception:
+        pass
+    videos = data.get("videos") or []
+    items = []
+    total = len(videos)
+    for raw in videos:
+        if not isinstance(raw, dict):
+            continue
+        url = str(raw.get("url") or "").strip()
+        if not url:
+            continue
+        items.append(
+            {
+                "archive_id": post_id,
+                "page_url": page,
+                "author": author,
+                "title": title,
+                "text": desc or title,
+                "thumbnail": thumb,
+                "m3u8": url,
+                "alts": [],
+                "index": int(raw.get("index") or 0) + 1,
+                "total": total,
+            }
+        )
+    if not items:
+        raise RuntimeError("这条帖没有视频")
+    return items
+
+
+def huangguo_video_episode_ids(page_url: str) -> list[int]:
+    host, video_id, _ep = huangguo_video_parts(page_url)
+    page = f"https://{host}/video/{video_id}/"
+    html = fetch_html_bytes(page, referer=page).decode("utf-8", "replace")
+    ids = sorted({int(x) for x in re.findall(r'data-ep-id="(\d+)"', html)})
+    return ids or [1]
+
+
+def huangguo_video_meta(page_url: str) -> dict[str, str]:
+    host, video_id, _ep = huangguo_video_parts(page_url)
+    page = f"https://{host}/video/{video_id}/"
+    title = f"黄果短剧-{video_id}"
+    author = "黄果短剧"
+    desc = title
+    thumb = ""
+    try:
+        html = fetch_html_bytes(page, referer=page).decode("utf-8", "replace")
+        raw_title = _text_from_html(html, r"<h1[^>]*>(.*?)</h1>") or _text_from_html(
+            html, r"<title[^>]*>(.*?)</title>"
+        )
+        title = re.sub(r"[-_|].*$", "", raw_title).strip() or title
+        author = _text_from_html(html, r'property="og:site_name"[^>]*content="([^"]+)"') or author
+        thumb = _text_from_html(html, r'property="og:image"[^>]*content="([^"]+)"')
+        desc = _text_from_html(html, r'name="description"[^>]*content="([^"]+)"') or title
+    except Exception:
+        pass
+    return {"title": title, "author": author, "text": desc, "thumbnail": thumb, "page": page}
+
+
+def fetch_huangguo_episode_playback(page_url: str, episode: int) -> dict:
+    host, video_id, _ep = huangguo_video_parts(page_url)
+    origin = f"https://{host}"
+    page = f"{origin}/video/{video_id}/" if episode <= 1 else f"{origin}/video/{video_id}/ep-{episode}/"
+    api = f"{origin}/api/videos/{video_id}/episodes/{episode}/playback"
+    payload = http_request_json_via_proxy(
+        api,
+        method="POST",
+        payload={},
+        headers={"Referer": page, "Origin": origin},
+        timeout=20,
+    )
+    if not isinstance(payload, dict) or payload.get("status") != 1:
+        msg = str(payload.get("msg") or "") if isinstance(payload, dict) else ""
+        raise RuntimeError(msg or f"黄果第 {episode} 集播放地址无效")
+    data = payload.get("data") or {}
+    if not isinstance(data, dict):
+        raise RuntimeError(f"黄果第 {episode} 集播放地址无效")
+    streams = data.get("streams") or {}
+    url = ""
+    if isinstance(streams, dict):
+        url = str(streams.get("main") or streams.get("hevc") or "").strip()
+    if not url:
+        raise RuntimeError(f"黄果第 {episode} 集没有视频")
+    return {"page": page, "video_id": video_id, "episode": int(data.get("ep") or episode), "url": url, "data": data}
+
+
+def decrypt_huangguo_image(data: bytes) -> bytes:
+    if len(data) < 16:
+        raise RuntimeError("封面数据太短")
+    aligned = data[: len(data) - (len(data) % 16)]
+    plain = _aes128_decrypt_openssl(aligned, HUANGGUO_IMAGE_KEY, HUANGGUO_IMAGE_IV)
+    if len(data) % 16:
+        plain += data[len(aligned) :]
+    if plain[:3] != b"\xff\xd8\xff" and plain[:8] != b"\x89PNG\r\n\x1a\n" and plain[:4] != b"RIFF":
+        raise RuntimeError("封面解密后不是图片")
+    return plain
+
+
+def _huangguo_search_page_url(host: str, kind: str, keyword: str, page: int) -> str:
+    encoded = urllib.parse.quote(urllib.parse.unquote(keyword), safe="")
+    if page <= 1:
+        return f"https://{host}/search/{kind}/{encoded}/"
+    return f"https://{host}/search/{kind}/{encoded}/{page}/"
+
+
+def search_huangguo(page_url: str) -> dict:
+    """List one search page. Does not start downloads."""
+    m = HUANGGUO_SEARCH_RE.search(page_url or "")
+    if not m:
+        raise RuntimeError("不是黄果短剧搜索页")
+    host, kind, keyword, page_raw = m.group(1), m.group(2).lower(), urllib.parse.unquote(m.group(3)), m.group(4)
+    page = max(1, int(page_raw or "1"))
+    url = _huangguo_search_page_url(host, kind, keyword, page)
+    html = fetch_html_bytes(url, referer=url).decode("utf-8", "replace")
+    pages = {page}
+    for raw in re.findall(r'data-pages="(\d+)"', html):
+        pages.add(max(1, int(raw)))
+    for raw in re.findall(rf"/search/{re.escape(kind)}/{re.escape(urllib.parse.quote(keyword, safe=''))}/(\d+)/", html):
+        pages.add(int(raw))
+    items: list[dict] = []
+    seen: set[str] = set()
+    result_html = html
+    block = re.search(
+        r'class="hg-search-results"[\s\S]*?<div class="hg-card-grid">([\s\S]*?)</div>\s*(?:<nav|</section>)',
+        html,
+    )
+    if block:
+        result_html = block.group(1)
+    for card in re.findall(r'<div class="hg-drama-card"(?:\s[^>]*)?>([\s\S]*?)</div>\s*</div>', result_html):
+        link = re.search(r'href="(/video/(\d+)/)"', card)
+        title_m = re.search(r'hg-drama-card__title"><a[^>]*>(.*?)</a>', card, re.S)
+        cover_m = re.search(r'data-src="(https?://[^"]+)"', card)
+        episode_m = re.search(r'hg-drama-card__episode">([^<]+)', card)
+        if not link or not title_m:
+            continue
+        video_id = link.group(2)
+        if video_id in seen:
+            continue
+        seen.add(video_id)
+        title = html_lib.unescape(re.sub(r"<[^>]+>", "", title_m.group(1))).strip()
+        items.append(
+            {
+                "id": video_id,
+                "title": title,
+                "url": f"https://{host}/video/{video_id}/",
+                "cover": cover_m.group(1) if cover_m else "",
+                "episode": html_lib.unescape(episode_m.group(1)).strip() if episode_m else "",
+            }
+        )
+    return {
+        "keyword": keyword,
+        "kind": kind,
+        "page": page,
+        "pages": max(pages) if pages else page,
+        "url": url,
+        "items": items,
+    }
+
+
+def expand_huangguo_video_jobs(page_url: str) -> list[tuple[str, str]]:
+    """One job per episode. Series pages and /ep-N/ both expand to the full show."""
+    host, video_id, _ep = huangguo_video_parts(page_url)
+    meta = huangguo_video_meta(page_url)
+    folder = safe_filename(meta.get("title") or f"黄果短剧-{video_id}")
+    jobs: list[tuple[str, str]] = []
+    for ep in huangguo_video_episode_ids(page_url):
+        if ep <= 1:
+            url = f"https://{host}/video/{video_id}/"
+        else:
+            url = f"https://{host}/video/{video_id}/ep-{ep}/"
+        jobs.append((url, folder))
+    return jobs
+
+
+def prepare_huangguo_episode_downloads(
+    page_url: str,
+    out_dir: Path,
+    skip_existing: bool = True,
+) -> list[PreparedDownload]:
+    host, video_id, episode = huangguo_video_parts(page_url)
+    meta = huangguo_video_meta(page_url)
+    playback = fetch_huangguo_episode_playback(page_url, episode)
+    media = playback["url"]
+    duration = 0.0
+    width = 0
+    height = 0
+    try:
+        playlist = resolve_hls_playlist(media, referer=playback["page"])
+        duration = float(playlist.get("duration") or 0)
+        res = str(playlist.get("resolution") or "")
+        if "x" in res:
+            width, height = [int(x) for x in res.split("x", 1)]
+    except Exception:
+        pass
+    title = safe_filename(meta.get("title") or f"黄果短剧-{video_id}")
+    dest = out_dir / f"{title}-{video_id}-ep{episode:02d}.mp4"
+    return [
+        PreparedDownload(
+            tweet_id=video_id,
+            media_id=str(episode),
+            author=str(meta.get("author") or "黄果短剧"),
+            text=f"第{episode}集 {meta.get('text') or meta.get('title') or ''}".strip(),
+            duration=duration,
+            thumbnail=str(meta.get("thumbnail") or ""),
+            fmt=VideoFormat(url=media, width=width, height=height, container="m3u8"),
+            dest=dest,
+            source=playback["page"],
+            skipped=bool(skip_existing and dest.exists() and dest.stat().st_size > 0),
+        )
+    ]
+
+
+def refresh_huangguo_episode_url(page_url: str, episode: int = 1) -> str:
+    return fetch_huangguo_episode_playback(page_url, max(1, episode))["url"]
+
+
+def refresh_huangguo_media_url(page_url: str, index: int = 0) -> str:
+    data = fetch_huangguo_playback(page_url)["data"]
+    for raw in data.get("videos") or []:
+        if not isinstance(raw, dict):
+            continue
+        if int(raw.get("index") or 0) == index and raw.get("url"):
+            return str(raw["url"])
+    for raw in data.get("videos") or []:
+        if isinstance(raw, dict) and raw.get("url"):
+            return str(raw["url"])
+    raise RuntimeError("黄果播放地址已失效")
+
+
 def build_archive_filename(item: dict, fmt: VideoFormat) -> str:
     height = f"{fmt.height}p" if fmt.height else "hls"
+    if is_huangguo_url(str(item.get("page_url") or "")):
+        title = safe_filename(item.get("title") or item.get("author") or "黄果短剧")
+        parts = [title, str(item.get("archive_id") or "video")]
+        if item.get("total", 1) > 1:
+            parts.append(str(item.get("index") or 1))
+        return "-".join(p for p in parts if p) + ".mp4"
     parts = [safe_filename(item.get("author") or "heiliao"), str(item.get("archive_id") or "video")]
     if item.get("total", 1) > 1:
         parts.append(str(item.get("index") or 1))
@@ -1761,6 +2274,13 @@ def prepare_archive_downloads(
 
 def refresh_archive_prepared(prepared: PreparedDownload) -> PreparedDownload:
     """Re-read the archives page so HLS auth_key is still valid."""
+    if is_huangguo_url(prepared.source):
+        try:
+            index = int(prepared.media_id or "1") - 1
+        except ValueError:
+            index = 0
+        prepared.fmt.url = refresh_huangguo_media_url(prepared.source, index=max(0, index))
+        return prepared
     if not is_archives_url(prepared.source):
         return prepared
     fresh_list = prepare_archive_downloads(prepared.source, prepared.dest.parent, skip_existing=False)
@@ -1797,7 +2317,20 @@ def process_archive(page_url: str, out_dir: Path, info_only: bool, skip_existing
         say(f"↓ {item.author}  {item.tweet_id}  HLS  -> {item.dest.name}")
         try:
             item = refresh_archive_prepared(item)
-            download_hls(item.fmt.url, item.dest, referer=item.source, alt_urls=item.alt_urls)
+            refresh = None
+            if is_huangguo_url(item.source):
+                try:
+                    slot = max(0, int(item.media_id or "1") - 1)
+                except ValueError:
+                    slot = 0
+                refresh = lambda src=item.source, index=slot: refresh_huangguo_media_url(src, index=index)
+            download_hls(
+                item.fmt.url,
+                item.dest,
+                referer=item.source,
+                alt_urls=item.alt_urls,
+                refresh_url=refresh,
+            )
             size_mb = item.dest.stat().st_size / 1048576
             say(f"✓ {item.dest}  {size_mb:.1f} MB")
         except Exception as err:
@@ -2111,6 +2644,74 @@ def fetch_eve568_search_page(origin: str, kinds: list[str], queries: dict, page:
     return data
 
 
+def _eve568_item_cover(item: dict) -> str:
+    for key in ("coverImage2", "coverImage1", "cover", "image", "poster"):
+        value = str(item.get(key) or "").strip()
+        if value.startswith("http"):
+            return value
+    return ""
+
+
+def _eve568_item_title(item: dict) -> str:
+    actors = item.get("actorNames") or []
+    actor = ""
+    if isinstance(actors, list) and actors:
+        actor = str(actors[0] or "").strip()
+    name = str(item.get("name") or item.get("title") or "").strip()
+    if actor and name and actor not in name:
+        return f"{actor} {name}"
+    return name or actor or str(item.get("id") or "")
+
+
+def search_eve568(page_url: str, page: int = 1) -> dict:
+    """One page of eve568 search results. Does not start downloads."""
+    m = EVE568_SEARCH_RE.search(page_url or "")
+    if not m:
+        raise RuntimeError("无法识别 eve568 搜索链接")
+    host, kind = m.group(1), m.group(2)
+    kinds = [kind] if kind else ["adult-long-video", "adult-short-video"]
+    origin = eve568_origin(page_url)
+    parsed = urllib.parse.urlparse(page_url if "://" in page_url else "http://" + page_url)
+    query = {k: (v[0] if v else "") for k, v in urllib.parse.parse_qs(parsed.query).items()}
+    if not any(query.get(k) for k in ("keyword", "actorName", "manufacturer")):
+        raise RuntimeError("搜索链接缺少 keyword / actorName / manufacturer")
+    page = max(1, int(page or 1))
+    payload = fetch_eve568_search_page(origin, kinds, query, page)
+    raw_items = payload.get("data") if isinstance(payload.get("data"), list) else []
+    pages = max(1, int(payload.get("numOfPages") or 1))
+    scheme = parsed.scheme or "http"
+    items: list[dict] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        if not isinstance(raw, dict):
+            continue
+        video_id = str(raw.get("id") or "")
+        if not video_id or video_id in seen:
+            continue
+        seen.add(video_id)
+        item_kind = EVE568_CATEGORY_KINDS.get(str(raw.get("categoryId") or ""), kind or "adult-long-video")
+        actors = raw.get("actorNames") or []
+        actor = str(actors[0]) if isinstance(actors, list) and actors else ""
+        items.append(
+            {
+                "id": video_id,
+                "title": _eve568_item_title(raw),
+                "url": f"{scheme}://{host}/v/{item_kind}/play/{video_id}",
+                "cover": _eve568_item_cover(raw),
+                "episode": actor,
+            }
+        )
+    keyword = (query.get("keyword") or query.get("actorName") or query.get("manufacturer") or "").strip()
+    return {
+        "keyword": keyword,
+        "kind": kind or "all",
+        "page": page,
+        "pages": pages,
+        "url": page_url,
+        "items": items,
+    }
+
+
 def expand_eve568_search_url(page_url: str) -> list[str]:
     m = EVE568_SEARCH_RE.search(page_url)
     if not m:
@@ -2341,9 +2942,9 @@ def process_tweet(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="xdl",
-        description="从 X/Twitter、黑料网、海角网 archives 或 eve568 播放页下载视频。",
+        description="从 X/Twitter、黑料网、海角网、黄果短剧 archives 或 eve568 播放页下载视频。",
     )
-    p.add_argument("urls", nargs="*", help="推文链接、数字 ID、/archives/ 或 eve568 播放链接，可多个")
+    p.add_argument("urls", nargs="*", help="推文链接、数字 ID、/archives/、黄果短剧或 eve568 播放链接，可多个")
     p.add_argument("-f", "--file", help="从文本文件读取链接，一行一条")
     p.add_argument("-o", "--output", default="downloads", help="保存目录（默认 ./downloads）")
     p.add_argument(
@@ -2357,7 +2958,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-skip", action="store_true", help="已存在的文件也重新下载")
     p.add_argument("--open", action="store_true", help="完成后打开保存目录（macOS）")
     p.add_argument("--serve", action="store_true", help="打开可视化界面")
-    p.add_argument("--port", type=int, default=8787, help="可视化界面端口（默认 8787）")
+    p.add_argument("--port", type=int, default=50000, help="可视化界面端口（默认 50000）")
     p.add_argument(
         "--proxy",
         default="system",
@@ -2432,6 +3033,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         eprint("\n示例: xdl.py https://x.com/user/status/123")
         eprint("      xdl.py https://example.com/archives/115738/")
         eprint("      xdl.py --proxy http://127.0.0.1:7890 https://www.hjw01.com/archives/193648/")
+        eprint("      xdl.py --proxy http://127.0.0.1:7890 https://huangguoai.com/archives/1211/")
+        eprint("      xdl.py --proxy http://127.0.0.1:7890 https://huangguoai.com/video/2833")
         eprint("      xdl.py 'http://pk.eve568.com/v?u=...&n=...&s=...' http://pk.eve568.com/v/adult-long-video/play/ID")
         eprint("界面:  xdl.py --serve")
         return 2
@@ -2453,6 +3056,48 @@ def main(argv: Optional[list[str]] = None) -> int:
                         info_only=args.info,
                         skip_existing=not args.no_skip,
                     )
+                continue
+            if item.startswith("http") and is_huangguo_search_url(item):
+                say(f"黄果搜索不自动下全部：{item}")
+                say("请用界面勾选，或 python3 xdl.py --serve 后搜索。")
+                errors += 1
+                continue
+            if item.startswith("http") and is_huangguo_video_url(item):
+                for episode_url, subdir in expand_huangguo_video_jobs(item):
+                    dest_dir = out_dir / subdir if subdir else out_dir
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    prepared = prepare_huangguo_episode_downloads(
+                        episode_url,
+                        dest_dir,
+                        skip_existing=not args.no_skip,
+                    )
+                    if args.info:
+                        for one in prepared:
+                            say(
+                                f"{subdir or one.author}/{one.tweet_id} ep{one.media_id}  "
+                                f"{format_duration(one.duration)}  {one.dest.name}"
+                            )
+                            say(f"  1. {one.fmt.label}  {one.fmt.url[:80]}")
+                        continue
+                    for one in prepared:
+                        if one.skipped:
+                            say(f"已存在，跳过  {one.dest.name}")
+                            continue
+                        say(f"↓ {one.text[:40]}  -> {one.dest.name}")
+                        try:
+                            episode = max(1, int(one.media_id or "1"))
+                            one.fmt.url = refresh_huangguo_episode_url(one.source, episode)
+                            download_hls(
+                                one.fmt.url,
+                                one.dest,
+                                referer=one.source,
+                                refresh_url=lambda src=one.source, ep=episode: refresh_huangguo_episode_url(src, ep),
+                            )
+                            size_mb = one.dest.stat().st_size / 1048576
+                            say(f"✓ {one.dest}  {size_mb:.1f} MB")
+                        except Exception as err:
+                            errors += 1
+                            eprint(f"✗ {episode_url}: {err}")
                 continue
             if item.startswith("http") and is_eve568_play_url(item):
                 errors += process_eve568(
