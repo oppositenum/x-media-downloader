@@ -122,6 +122,7 @@ function renderJobs() {
     const title = job.author ? `@${job.author}` : job.source;
     const sub = preview(job.text) || job.filename || job.source;
     const canCancel = ["queued", "resolving", "downloading"].includes(job.status);
+    const baiduNote = job.baidu ? `<span class="job-baidu">网盘：${escapeHtml(job.baidu_dest || "/AI 漫剧/" + (job.subdir || ""))}</span>` : "";
     const canRetry = job.status === "error";
     const canPlay = ["done", "skipped"].includes(job.status) && job.filename;
     el.innerHTML = `
@@ -134,7 +135,7 @@ function renderJobs() {
       </div>
       <div class="bar"><span style="width:${job.percent || 0}%"></span></div>
       <div class="job-foot">
-        <span>${jobFoot(job)}</span>
+        <span>${jobFoot(job)}${baiduNote ? "  ·  " + baiduNote : ""}</span>
         <div class="job-actions">
           ${canPlay ? `<button class="ghost" data-play="${escapeAttr(job.filename)}">播放</button>` : ""}
           ${canRetry ? `<button class="ghost" data-retry="${job.id}">重试</button>` : ""}
@@ -396,15 +397,62 @@ $("hgNext").addEventListener("click", () => {
   if (state.hg.page < state.hg.pages) runHgSearch(state.hg.query, state.hg.page + 1, state.hg.source);
 });
 
+function askBaiduUpload(count) {
+  const dialog = $("baiduDialog");
+  $("baiduDialogCount").textContent = `已选 ${count} 部，每部下载全集。`;
+  const account = $("baiduDialogAccount");
+  const uploadBtn = $("baiduDialogUpload");
+  account.textContent = "正在检查网盘账号…";
+  account.className = "";
+  uploadBtn.disabled = true;
+  api("/api/baidu-status")
+    .then((s) => {
+      if (s.available) {
+        account.textContent = `当前账号：${s.user}`;
+        account.className = "ok";
+        uploadBtn.disabled = false;
+      } else {
+        account.textContent = `无法上传：${s.error || "网盘不可用"}`;
+        account.className = "bad";
+      }
+    })
+    .catch((err) => {
+      account.textContent = `无法上传：${err.message}`;
+      account.className = "bad";
+    });
+  return new Promise((resolve) => {
+    const onClick = (ev) => {
+      const btn = ev.target.closest("[data-choice]");
+      if (!btn || btn.disabled) return;
+      dialog.close(btn.dataset.choice);
+    };
+    const onClose = () => {
+      dialog.removeEventListener("click", onClick);
+      resolve(dialog.returnValue || "cancel");
+    };
+    dialog.returnValue = "";
+    dialog.addEventListener("click", onClick);
+    dialog.addEventListener("close", onClose, { once: true });
+    dialog.showModal();
+  });
+}
+
 $("hgDownload").addEventListener("click", async () => {
   const urls = [...state.hg.picked];
   if (!urls.length) return;
+  let baidu = false;
+  if (state.hg.source === "huangguo") {
+    const choice = await askBaiduUpload(urls.length);
+    if (choice === "cancel") return;
+    baidu = choice === "upload";
+  }
   $("hgDownload").disabled = true;
   $("composerHint").textContent = "";
   $("composerHint").classList.remove("ok");
   try {
-    await api("/api/download", { text: urls.join("\n"), quality: $("quality").value });
-    const note = state.hg.source === "huangguo" ? "每部下载全集" : "按所选条目下载";
+    await api("/api/download", { text: urls.join("\n"), quality: $("quality").value, baidu });
+    let note = state.hg.source === "huangguo" ? "每部下载全集" : "按所选条目下载";
+    if (baidu) note += "，下载完自动上传网盘";
     $("composerHint").textContent = `已加入 ${urls.length} 部，${note}。`;
     $("composerHint").classList.add("ok");
     state.hg.picked = new Set();

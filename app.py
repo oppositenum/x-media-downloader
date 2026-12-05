@@ -46,6 +46,8 @@ settings = {
 }
 worker_busy = False
 stop_worker = threading.Event()
+BAIDU_ROOT = "/AI 漫剧"
+baidu_queue: "Queue[str]" = Queue()
 
 
 def log(msg: str) -> None:
@@ -313,12 +315,14 @@ def media_path(rel: str) -> Optional[Path]:
     return path
 
 
-def new_job(source: str, quality: str, subdir: str = "") -> dict[str, Any]:
+def new_job(source: str, quality: str, subdir: str = "", baidu: bool = False) -> dict[str, Any]:
     job = {
         "id": uuid.uuid4().hex[:12],
         "source": source,
         "quality": quality,
         "subdir": subdir,
+        "baidu": bool(baidu),
+        "baidu_dest": "",
         "status": "queued",
         "stage": "等待中",
         "author": "",
@@ -371,7 +375,7 @@ def retry_failed_jobs(job_ids: Optional[list[str]] = None) -> list[dict[str, Any
         if key in seen:
             continue
         seen.add(key)
-        created.append(new_job(source, quality, subdir=subdir))
+        created.append(new_job(source, quality, subdir=subdir, baidu=bool(job.get("baidu"))))
     return created
 
 
@@ -678,6 +682,91 @@ def run_one(job: dict[str, Any]) -> None:
             update_job(job_id, status="error", stage="失败", error="；".join(item_errors))
 
 
+def baidu_cli() -> Optional[str]:
+    found = shutil.which("BaiduPCS-Go")
+    if found:
+        return found
+    for cand in ("/opt/homebrew/bin/BaiduPCS-Go", "/usr/local/bin/BaiduPCS-Go"):
+        if Path(cand).exists():
+            return cand
+    return None
+
+
+def baidu_status() -> dict[str, Any]:
+    cli = baidu_cli()
+    if not cli:
+        return {"available": False, "user": "", "root": BAIDU_ROOT, "error": "未安装 BaiduPCS-Go"}
+    try:
+        out = subprocess.run([cli, "who"], capture_output=True, text=True, timeout=20).stdout
+    except Exception as err:  # noqa: BLE001
+        return {"available": False, "user": "", "root": BAIDU_ROOT, "error": str(err)}
+    m = re.search(r"用户名:\s*([^,]+)", out)
+    user = m.group(1).strip() if m else ""
+    if not user:
+        return {"available": False, "user": "", "root": BAIDU_ROOT, "error": "百度网盘未登录"}
+    return {"available": True, "user": user, "root": BAIDU_ROOT, "error": ""}
+
+
+def baidu_remote_size(cli: str, remote_path: str) -> int:
+    out = subprocess.run([cli, "meta", remote_path], capture_output=True, text=True, timeout=60).stdout
+    m = re.search(r"文件大小\s+(\d+),", out)
+    return int(m.group(1)) if m else -1
+
+
+def upload_to_baidu(job_id: str) -> None:
+    with lock:
+        job = dict(jobs.get(job_id) or {})
+    rel = job.get("filename") or ""
+    path = media_path(rel)
+    if not path or not path.exists():
+        update_job(job_id, status="error", stage="上传网盘失败", error=f"找不到本地文件: {rel}")
+        return
+    cli = baidu_cli()
+    if not cli:
+        update_job(job_id, status="error", stage="上传网盘失败", error="未安装 BaiduPCS-Go")
+        return
+    # Same folder name as the local drama folder, e.g. /AI 漫剧/恋与深空/
+    folder = path.parent.name if path.parent != out_dir().resolve() else (job.get("subdir") or "")
+    dest_dir = f"{BAIDU_ROOT}/{folder}" if folder else BAIDU_ROOT
+    remote_path = f"{dest_dir}/{path.name}"
+    size = path.stat().st_size
+    update_job(job_id, status="uploading", stage="上传网盘中", baidu_dest=dest_dir, error="")
+    try:
+        existing = baidu_remote_size(cli, remote_path)
+        if existing != size:
+            policy = "overwrite" if existing >= 0 else "skip"
+            # upload fails with "文件不存在" when the target folder is missing
+            subprocess.run([cli, "mkdir", dest_dir], capture_output=True, text=True, timeout=60)
+            proc = subprocess.run(
+                [cli, "upload", "--policy", policy, "--retry", "3", str(path), dest_dir],
+                capture_output=True,
+                text=True,
+                timeout=6 * 3600,
+            )
+            existing = baidu_remote_size(cli, remote_path)
+            if existing != size:
+                lines = (proc.stdout + proc.stderr).replace("\r", "\n").splitlines()
+                reasons = [ln.strip() for ln in lines if "错误" in ln or "error" in ln.lower()]
+                detail = reasons[-1] if reasons else " / ".join(ln.strip() for ln in lines[-3:] if ln.strip())
+                raise RuntimeError("上传网盘失败" + (f": {detail}" if detail else ""))
+    except Exception as err:  # noqa: BLE001
+        update_job(job_id, status="error", stage="上传网盘失败", error=str(err))
+        return
+    update_job(job_id, status="done", stage="已上传网盘")
+
+
+def baidu_worker_loop() -> None:
+    while not stop_worker.is_set():
+        try:
+            job_id = baidu_queue.get(timeout=0.5)
+        except Empty:
+            continue
+        try:
+            upload_to_baidu(job_id)
+        except Exception as err:  # noqa: BLE001
+            update_job(job_id, status="error", stage="上传网盘失败", error=str(err))
+
+
 def worker_loop() -> None:
     global worker_busy
     while not stop_worker.is_set():
@@ -695,9 +784,14 @@ def worker_loop() -> None:
             continue
         worker_busy = True
         run_one(nxt)
+        with lock:
+            finished = dict(jobs.get(nxt["id"]) or {})
+        if finished.get("baidu") and finished.get("status") in {"done", "skipped"}:
+            update_job(finished["id"], status="uploading", stage="等待上传网盘")
+            baidu_queue.put(finished["id"])
 
 
-def enqueue(text: str, quality: str) -> list[dict[str, Any]]:
+def enqueue(text: str, quality: str, baidu: bool = False) -> list[dict[str, Any]]:
     items = xdl.extract_all_inputs(text)
     expanded: list[str] = []
     seen: set[str] = set()
@@ -715,7 +809,10 @@ def enqueue(text: str, quality: str) -> list[dict[str, Any]]:
                 expanded.append((url, subdir))
     if not expanded:
         raise ValueError("没有识别到推文链接、ID、archives、黄果短剧、eve568 链接或搜索关键词")
-    created = [new_job(url, quality, subdir=subdir) for url, subdir in expanded]
+    created = [
+        new_job(url, quality, subdir=subdir, baidu=baidu and xdl.is_huangguo_video_url(url))
+        for url, subdir in expanded
+    ]
     return created
 
 
@@ -871,6 +968,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_file(STATIC / path[len("/web/") :], None)
         if path in {"/app.js", "/style.css"}:
             return self._send_file(STATIC / path.lstrip("/"), None)
+        if path == "/api/baidu-status":
+            status, body, ctype = json_bytes({"ok": True, **baidu_status()})
+            return self._send(status, body, ctype)
         if path == "/api/state":
             status, body, ctype = json_bytes(snapshot())
             return self._send(status, body, ctype)
@@ -911,7 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
                 found = xdl.remember_eve568_creds_from_text(text)
                 if found.get("u"):
                     _persist_eve568_creds(found)
-                created = enqueue(text, quality)
+                created = enqueue(text, quality, baidu=bool(data.get("baidu")))
                 status, body, ctype = json_bytes({"ok": True, "jobs": created})
                 return self._send(status, body, ctype)
             if path == "/api/cancel":
@@ -1009,7 +1109,7 @@ class Handler(BaseHTTPRequestHandler):
                     keep_ids = [
                         i
                         for i in job_order
-                        if jobs.get(i, {}).get("status") in {"queued", "resolving", "downloading"}
+                        if jobs.get(i, {}).get("status") in {"queued", "resolving", "downloading", "uploading"}
                     ]
                     keep = set(keep_ids)
                     for i in list(jobs):
@@ -1142,6 +1242,7 @@ def serve(port: int = 8787, out_dir_value: str = "downloads", proxy: Optional[st
     scan_library()
     worker = threading.Thread(target=worker_loop, name="xdl-worker", daemon=True)
     worker.start()
+    threading.Thread(target=baidu_worker_loop, name="xdl-baidu", daemon=True).start()
 
     httpd = None
     bound = port

@@ -146,6 +146,18 @@
       </div>
     </div>
 
-    <script src="/app.js?v=20261202c"></script>
+    <dialog id="baiduDialog" class="baidu-dialog">
+      <h3>下载后上传到百度网盘？</h3>
+      <p id="baiduDialogCount"></p>
+      <p>每集下载完成后自动上传到 <code>/AI 漫剧/剧名/</code>，网盘里已有且大小一致的会跳过。</p>
+      <p id="baiduDialogAccount">正在检查网盘账号…</p>
+      <div class="baidu-dialog-actions">
+        <button class="ghost" type="button" data-choice="cancel">取消</button>
+        <button class="ghost" type="button" data-choice="local">仅下载</button>
+        <button id="baiduDialogUpload" class="primary" type="button" data-choice="upload">下载并上传</button>
+      </div>
+    </dialog>
+
+    <script src="/app.js?v=20261205a"></script>
   </body>
 </html>
