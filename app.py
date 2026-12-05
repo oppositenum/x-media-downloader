@@ -738,7 +738,8 @@ def upload_to_baidu(job_id: str) -> None:
             # upload fails with "文件不存在" when the target folder is missing
             subprocess.run([cli, "mkdir", dest_dir], capture_output=True, text=True, timeout=60)
             proc = subprocess.run(
-                [cli, "upload", "--policy", policy, "--retry", "3", str(path), dest_dir],
+                # --norapid: rapid upload needs STOKEN and fails with "获取用户uk错误"
+                [cli, "upload", "--norapid", "--policy", policy, "--retry", "3", str(path), dest_dir],
                 capture_output=True,
                 text=True,
                 timeout=6 * 3600,
@@ -797,8 +798,8 @@ def enqueue(text: str, quality: str, baidu: bool = False) -> list[dict[str, Any]
     seen: set[str] = set()
     for item in items:
         batch: list[tuple[str, str]] = [(item, "")]
-        if item.startswith("http") and xdl.is_huangguo_search_url(item):
-            raise ValueError("黄果搜索请在界面里勾选剧集后再下载")
+        if item.startswith("http") and (xdl.is_huangguo_search_url(item) or xdl.is_huangguo_listing_url(item)):
+            raise ValueError("黄果搜索/分类/榜单页请在界面里勾选剧集后再下载")
         if item.startswith("http") and xdl.is_eve568_search_url(item):
             batch = xdl.expand_eve568_search_jobs(item)
         elif item.startswith("http") and xdl.is_huangguo_video_url(item):
@@ -907,6 +908,14 @@ class Handler(BaseHTTPRequestHandler):
             page_no = max(1, int(page or "1"))
         except ValueError:
             page_no = 1
+        if xdl.is_huangguo_listing_url(raw):
+            try:
+                result = xdl.search_huangguo_listing(raw, page_no)
+            except Exception as err:
+                status, body, ctype = json_bytes({"ok": False, "error": str(err)}, 502)
+                return self._send(status, body, ctype)
+            status, body, ctype = json_bytes({"ok": True, **result})
+            return self._send(status, body, ctype)
         if raw.startswith("http") and xdl.is_huangguo_search_url(raw):
             url = xdl.normalize_huangguo_search_url(raw)
             if page_no > 1:

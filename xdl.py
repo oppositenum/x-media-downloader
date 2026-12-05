@@ -2129,6 +2129,142 @@ def search_huangguo(page_url: str) -> dict:
     }
 
 
+HUANGGUO_LISTING_SKIP = {"video", "search", "post", "static", "api", "user", "login", "register"}
+
+
+def is_huangguo_listing_url(value: str) -> bool:
+    """Channel / category / rank pages like /original/manju/, /ai-duanju/random/3/, /ranks/hot/."""
+    raw = (value or "").strip()
+    if not raw or is_huangguo_video_url(raw) or is_huangguo_search_url(raw):
+        return False
+    parsed = urllib.parse.urlparse(raw if "://" in raw else "https://" + raw)
+    if not is_huangguo_host(parsed.hostname or ""):
+        return False
+    parts = [x for x in parsed.path.split("/") if x]
+    return bool(parts) and parts[0].lower() not in HUANGGUO_LISTING_SKIP
+
+
+def huangguo_listing_parts(page_url: str) -> tuple[str, str, int]:
+    """-> (host, base path like '/ai-duanju/random/', page)."""
+    raw = (page_url or "").strip()
+    parsed = urllib.parse.urlparse(raw if "://" in raw else "https://" + raw)
+    host = (parsed.hostname or "huangguoai.com").lower()
+    parts = [x for x in parsed.path.split("/") if x]
+    page = 1
+    if len(parts) > 1 and parts[-1].isdigit():
+        page = max(1, int(parts.pop()))
+    return host, "/" + "/".join(parts) + "/", page
+
+
+def _huangguo_card_items(html: str, host: str) -> list[dict]:
+    items: list[dict] = []
+    seen: set[str] = set()
+    # Grid cards (channel/category pages, search results).
+    for card in re.findall(r'<div class="hg-drama-card"(?:\s[^>]*)?>([\s\S]*?)</div>\s*</div>', html):
+        link = re.search(r'href="(?:https?://[^/"]+)?/video/(\d+)/"', card)
+        title_m = re.search(r'hg-drama-card__title"[^>]*>\s*<a[^>]*>(.*?)</a>', card, re.S)
+        if not link or not title_m:
+            continue
+        cover_m = re.search(r'data-src="(https?://[^"]+)"', card)
+        episode_m = re.search(r'hg-drama-card__episode">([^<]+)', card)
+        _push_huangguo_item(items, seen, host, link.group(1), title_m.group(1),
+                            cover_m.group(1) if cover_m else "",
+                            episode_m.group(1) if episode_m else "")
+    # Rank list rows (/ranks/*).
+    for row in re.findall(r'<div class="hg-rank-item"(?:\s[^>]*)?>([\s\S]*?)hg-rank-item__heat', html):
+        link = re.search(r'href="(?:https?://[^/"]+)?/video/(\d+)/"', row)
+        title_m = re.search(r'hg-rank-item__title"[^>]*>\s*<a[^>]*>(.*?)</a>', row, re.S)
+        if not link or not title_m:
+            continue
+        cover_m = re.search(r'data-src="(https?://[^"]+)"', row)
+        episode_m = re.search(r'hg-rank-item__ep">([^<]+)<', row)
+        _push_huangguo_item(items, seen, host, link.group(1), title_m.group(1),
+                            cover_m.group(1) if cover_m else "",
+                            episode_m.group(1) if episode_m else "")
+    return items
+
+
+def _push_huangguo_item(items: list[dict], seen: set[str], host: str, video_id: str,
+                        title_html: str, cover: str, episode: str) -> None:
+    if video_id in seen:
+        return
+    seen.add(video_id)
+    items.append(
+        {
+            "id": video_id,
+            "title": html_lib.unescape(re.sub(r"<[^>]+>", "", title_html)).strip(),
+            "url": f"https://{host}/video/{video_id}/",
+            "cover": cover,
+            "episode": html_lib.unescape(episode).strip(),
+        }
+    )
+
+
+def search_huangguo_listing(page_url: str, page: int = 0) -> dict:
+    """List one page of a Huangguo channel/category/rank page. Does not start downloads."""
+    host, base, url_page = huangguo_listing_parts(page_url)
+    page = max(1, page or url_page)
+    url = f"https://{host}{base}" + (f"{page}/" if page > 1 else "")
+    html = fetch_html_bytes(url, referer=f"https://{host}/").decode("utf-8", "replace")
+
+    # Channel pages ship every tab (latest/hot/random) in one document; only
+    # the active panel belongs to this URL.
+    body = html
+    active = re.search(r'<div class="hg-card-grid is-active"[^>]*data-channel-panel="([^"]+)"[^>]*>', html)
+    panel = ""
+    if active:
+        panel = active.group(1)
+        end = html.find('<div class="hg-channel-pager"', active.end())
+        body = html[active.end(): end if end > 0 else None]
+    else:
+        start = html.find('class="hg-list-page')
+        if start > 0:
+            end = html.find('<section class="hg-faq"', start)
+            body = html[start: end if end > 0 else None]
+
+    pages = {page}
+    pager_html = html
+    if panel:
+        pm = re.search(rf'<div class="hg-channel-pager" data-channel-panel="{re.escape(panel)}"[^>]*>([\s\S]*?)</nav>', html)
+        pager_html = pm.group(1) if pm else ""
+    # The pager of the active panel tells the real paging base: /ai-duanju/ shows
+    # the "hot" tab by default and pages as /ai-duanju/hot/N/.
+    # Callers should page with the returned "query" (the real paging base).
+    page_base = base
+    if pager_html is not html or not panel:
+        nav = pager_html if panel else "".join(re.findall(r'<nav class="hg-pager"[\s\S]*?</nav>', html))
+        for href, raw in re.findall(r'href="(/[^"?#]*?/)(\d+)/"', nav):
+            if href.startswith(base):
+                page_base = href
+                pages.add(int(raw))
+
+    def clean(text: str) -> str:
+        text = html_lib.unescape(re.sub(r"<[^>]+>", " ", text))
+        text = re.sub(r"第\s*\d+\s*页", " ", text)
+        return re.sub(r"\s+", " ", text).strip().strip("【】·").strip()
+
+    lead = re.search(r'hg-channel-lead__name">([^<]+)<', html)
+    if lead:
+        title = clean(lead.group(1))
+    else:
+        t = re.search(r"<title>([^<]+)</title>", html)
+        title = re.split(r"\s*[-_|｜]\s*", clean(t.group(1)))[0] if t else base
+    tab_m = (
+        re.search(rf'<a [^>]*data-tab="{re.escape(panel)}"[^>]*>([\s\S]*?)</a>', html) if panel else None
+    ) or re.search(r'<a class="hg-(?:channel|pill)-tabs__item is-active"[^>]*>([\s\S]*?)</a>', html)
+    tab = clean(tab_m.group(1)) if tab_m else ""
+    label = f"{title} · {tab}" if tab and tab not in title else title
+    return {
+        "keyword": label,
+        "kind": "listing",
+        "page": page,
+        "pages": max(pages),
+        "url": url,
+        "query": f"https://{host}{page_base}",
+        "items": _huangguo_card_items(body, host),
+    }
+
+
 def expand_huangguo_video_jobs(page_url: str) -> list[tuple[str, str]]:
     """One job per episode. Series pages and /ep-N/ both expand to the full show."""
     host, video_id, _ep = huangguo_video_parts(page_url)

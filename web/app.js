@@ -5,7 +5,7 @@ const state = {
   library: [],
   settings: { out_dir: "", quality: "best", proxy: "system", proxy_label: "" },
   playing: null,
-  hg: { source: "huangguo", query: "", page: 1, pages: 1, items: [], picked: new Set() },
+  hg: { source: "huangguo", query: "", label: "", page: 1, pages: 1, items: [], picked: new Set() },
 };
 
 function fmtBytes(n) {
@@ -268,6 +268,10 @@ function keywordSearchQuery(text) {
   const raw = (text || "").trim();
   if (!raw || raw.includes("\n")) return null;
   if (/huangguoai\.com\/search\/(?:video|post)\//i.test(raw)) return { source: "huangguo", query: raw };
+  // Channel / category / rank pages: /original/manju/, /ai-duanju/random/, /ranks/hot/ ...
+  if (/^(?:https?:\/\/)?(?:[\w-]+\.)*huangguoai\.com\/(?!video\/|search\/)[\w-]+/i.test(raw)) {
+    return { source: "huangguo", query: raw };
+  }
   if (/eve568\.com\/v\/(?:[\w-]+\/)?search/i.test(raw)) return { source: "eve568", query: raw };
   if (/^https?:\/\//i.test(raw)) return null;
   if (/^\d{6,}$/.test(raw)) return null;
@@ -285,7 +289,9 @@ function renderHgSearch() {
   }
   box.hidden = false;
   const label = hg.source === "eve568" ? "eve568" : "黄果";
-  $("hgSearchTitle").textContent = hg.query ? `${label}「${hg.query}」` : `${label}搜索`;
+  const shown = hg.label || hg.query;
+  $("hgSearchTitle").textContent = shown ? `${label}「${shown}」` : `${label}搜索`;
+  $("hgSearchTitle").title = hg.query || "";
   $("hgSearchMeta").textContent = hg.items.length ? `本页 ${hg.items.length} 部，已选 ${hg.picked.size}` : "没有结果";
   $("hgPage").textContent = `${hg.page} / ${hg.pages}`;
   $("hgPrev").disabled = hg.page <= 1;
@@ -318,6 +324,7 @@ async function runHgSearch(query, page, source) {
   hint.textContent = channel === "eve568" ? "正在搜索 eve568…" : "正在搜索黄果短剧…";
   hint.classList.remove("ok");
   state.hg.source = channel;
+  if (query !== state.hg.query) state.hg.label = "";
   state.hg.query = query;
   state.hg.page = page || 1;
   $("hgSearch").hidden = false;
@@ -327,7 +334,9 @@ async function runHgSearch(query, page, source) {
       `${endpoint}?q=${encodeURIComponent(query)}&page=${state.hg.page}`
     );
     state.hg.source = channel;
-    state.hg.query = data.keyword || query;
+    // Listing pages return the real paging base in data.query (e.g. /ai-duanju/ pages via /ai-duanju/hot/N/).
+    state.hg.query = data.query || data.keyword || query;
+    state.hg.label = data.query ? data.keyword || "" : "";
     state.hg.page = data.page || 1;
     state.hg.pages = data.pages || 1;
     state.hg.items = data.items || [];

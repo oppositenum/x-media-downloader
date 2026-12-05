@@ -114,7 +114,8 @@ def main() -> int:
         print(f"\n==> {dest} ({len(todo)} 集, {policy})", flush=True)
         # BaiduPCS-Go upload fails with "文件不存在" if the target dir is missing.
         subprocess.run([PCS, "mkdir", dest], capture_output=True)
-        subprocess.run([PCS, "upload", "--policy", policy, *map(str, todo), dest])
+        # --norapid: rapid upload needs STOKEN ("获取用户uk错误"); -l 1 avoids rate limits.
+        subprocess.run([PCS, "upload", "--norapid", "-l", "1", "--policy", policy, *map(str, todo), dest])
         # Exit code is unreliable; verify by remote size instead.
         got = remote_sizes([f"{dest}/{f.name}" for f in todo])
         bad = [f.name for f in todo if got.get(f"{dest}/{f.name}") != f.stat().st_size]
