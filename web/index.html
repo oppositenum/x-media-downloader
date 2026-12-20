@@ -5,116 +5,207 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>X 视频下载器</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23fff'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-size='18' font-family='system-ui' font-weight='800'%3EX%3C/text%3E%3C/svg%3E" />
-    <link rel="stylesheet" href="/style.css?v=20261202c" />
+    <link rel="stylesheet" href="/style.css?v=20261220j" />
   </head>
   <body>
     <div class="app">
-      <header class="topbar">
+      <aside class="sidebar">
         <div class="brand">
           <span class="logo" aria-hidden="true">X</span>
           <div>
             <h1>视频下载器</h1>
-            <p>X 帖子 / 黑料网 / 海角网 / 黄果短剧 / eve568 · 本地播放</p>
+            <p>本机后台</p>
           </div>
         </div>
-        <div class="top-actions">
-          <button id="pickDir" class="ghost" type="button" title="选择保存目录">目录</button>
-          <span id="outDir" class="path" title="保存目录">—</span>
-          <button id="openDir" class="ghost" type="button">在访达中显示</button>
+        <nav class="nav" id="nav">
+          <button type="button" class="nav-item is-active" data-page="download">
+            <span>下载</span>
+            <small>贴链接 / 搜索</small>
+          </button>
+          <button type="button" class="nav-item" data-page="jobs">
+            <span>任务</span>
+            <em id="navJobs" hidden>0</em>
+            <small>下载 / 上传进度</small>
+          </button>
+          <button type="button" class="nav-item" data-page="watch">
+            <span>追剧</span>
+            <em id="navWatch" hidden>0</em>
+            <small>定时 / 后台 / 缺集</small>
+          </button>
+          <button type="button" class="nav-item" data-page="library">
+            <span>片库</span>
+            <em id="navLibrary" hidden>0</em>
+            <small>本机已下视频</small>
+          </button>
+          <button type="button" class="nav-item" data-page="settings">
+            <span>设置</span>
+            <small>代理 / 目录 / 后台</small>
+          </button>
+        </nav>
+        <div class="sidebar-foot">
+          <span id="sidebarProxy" class="sidebar-note">代理：—</span>
         </div>
-      </header>
+      </aside>
 
-      <div class="workspace">
-        <section class="pane pane-left">
-          <div class="composer">
-            <label class="sr" for="urls">视频链接</label>
-            <textarea
-              id="urls"
-              rows="5"
-              placeholder="粘贴链接，或贴关键词。先选下面的搜索渠道，结果出封面后再勾选下载"
-            ></textarea>
-            <div class="composer-row">
-              <label class="field">
-                清晰度
-                <select id="quality">
-                  <option value="best">最高</option>
-                  <option value="1440">1440p</option>
-                  <option value="1080">1080p</option>
-                  <option value="720">720p</option>
-                  <option value="360">360p</option>
-                  <option value="270">270p</option>
-                </select>
+      <div class="shell">
+        <header class="topbar">
+          <div>
+            <h2 id="pageTitle">下载</h2>
+            <p id="pageDesc">粘贴链接或关键词，搜索结果在本页完整列出。</p>
+          </div>
+          <p id="pageHint" class="hint"></p>
+        </header>
+
+        <main class="pages">
+          <section class="page is-active" data-page="download" id="page-download">
+            <div class="composer">
+              <label class="sr" for="urls">视频链接</label>
+              <textarea
+                id="urls"
+                rows="6"
+                placeholder="粘贴链接，或贴关键词。先选下面的搜索渠道，结果出封面后再勾选下载"
+              ></textarea>
+              <div class="composer-row">
+                <label class="field">
+                  清晰度
+                  <select id="quality">
+                    <option value="best">最高</option>
+                    <option value="1440">1440p</option>
+                    <option value="1080">1080p</option>
+                    <option value="720">720p</option>
+                    <option value="360">360p</option>
+                    <option value="270">270p</option>
+                  </select>
+                </label>
+                <label class="field">
+                  关键词渠道
+                  <select id="searchSource">
+                    <option value="huangguo">黄果短剧</option>
+                    <option value="eve568">eve568</option>
+                  </select>
+                </label>
+                <button id="download" class="primary" type="button">开始下载</button>
+              </div>
+              <label class="check-row" id="watchRow">
+                <input id="watchOnDownload" type="checkbox" />
+                下载黄果时加入每日追剧（对照网盘缺集才下，传完删本地，完结后停）
               </label>
-              <label class="field">
-                关键词渠道
-                <select id="searchSource">
-                  <option value="huangguo">黄果短剧</option>
-                  <option value="eve568">eve568</option>
-                </select>
-              </label>
-              <button id="download" class="primary" type="button">开始下载</button>
+              <p id="composerHint" class="hint"></p>
             </div>
-            <div class="proxy-row">
-              <label class="field grow">
-                下载代理
-                <input
-                  id="proxy"
-                  type="text"
-                  spellcheck="false"
-                  autocomplete="off"
-                  placeholder="system / direct / http://127.0.0.1:7890"
-                />
-              </label>
-              <button id="proxyApply" class="ghost" type="button">保存</button>
-              <button id="proxyTest" class="ghost" type="button">测试</button>
-            </div>
-            <p id="proxyStatus" class="proxy-status">当前：系统环境</p>
-            <p id="composerHint" class="hint"></p>
-          </div>
 
-          <div id="hgSearch" class="hg-search" hidden>
-            <div class="hg-search-head">
-              <strong id="hgSearchTitle">黄果搜索</strong>
-              <span id="hgSearchMeta"></span>
-              <button id="hgSelectPage" class="text-btn" type="button">全选本页</button>
-              <button id="hgClearPick" class="text-btn" type="button">清空</button>
+            <div id="hgSearch" class="hg-search" hidden>
+              <div class="hg-search-head">
+                <strong id="hgSearchTitle">黄果搜索</strong>
+                <span id="hgSearchMeta"></span>
+                <button id="hgSelectPage" class="text-btn" type="button">全选本页</button>
+                <button id="hgClearPick" class="text-btn" type="button">清空</button>
+              </div>
+              <div id="hgResults" class="hg-results"></div>
+              <div class="hg-search-foot">
+                <button id="hgPrev" class="ghost" type="button">上一页</button>
+                <span id="hgPage"></span>
+                <button id="hgNext" class="ghost" type="button">下一页</button>
+                <button id="hgDownload" class="primary" type="button">下载所选</button>
+              </div>
             </div>
-            <div id="hgResults" class="hg-results"></div>
-            <div class="hg-search-foot">
-              <button id="hgPrev" class="ghost" type="button">上一页</button>
-              <span id="hgPage"></span>
-              <button id="hgNext" class="ghost" type="button">下一页</button>
-              <button id="hgDownload" class="primary" type="button">下载所选</button>
-            </div>
-          </div>
+          </section>
 
-          <div class="section-head">
-            <h2>任务</h2>
-            <div class="section-actions">
-              <button id="retryFailed" class="text-btn" type="button">重试失败</button>
-              <button id="clearDone" class="text-btn" type="button">清除已完成</button>
+          <section class="page" data-page="jobs" id="page-jobs" hidden>
+            <div class="section-head">
+              <h2>下载队列</h2>
+              <div class="section-actions">
+                <button id="retryFailed" class="text-btn" type="button">重试失败</button>
+                <button id="clearDone" class="text-btn" type="button">清除已完成</button>
+              </div>
             </div>
-          </div>
-          <div id="jobSummary" class="job-summary" hidden>
-            <span data-k="total">共 0</span>
-            <span data-k="done" class="ok">已完成 0</span>
-            <span data-k="running">进行中 0</span>
-            <span data-k="error" class="bad">失败 0</span>
-            <span data-k="cancelled">已取消 0</span>
-            <span class="job-summary-bar"><i id="jobSummaryBar"></i></span>
-          </div>
-          <div id="jobs" class="jobs"></div>
-          <p id="jobsEmpty" class="empty">还没有任务。贴链接，或直接贴名字做 eve568 搜索。</p>
-        </section>
+            <div id="jobSummary" class="job-summary" hidden>
+              <span data-k="total">共 0</span>
+              <span data-k="done" class="ok">已完成 0</span>
+              <span data-k="running">进行中 0</span>
+              <span data-k="error" class="bad">失败 0</span>
+              <span data-k="cancelled">已取消 0</span>
+              <span class="job-summary-bar"><i id="jobSummaryBar"></i></span>
+            </div>
+            <div id="jobs" class="jobs"></div>
+            <p id="jobsEmpty" class="empty">还没有任务。到「下载」页贴链接，或贴名字搜索。</p>
+          </section>
 
-        <section class="pane pane-right">
-          <div class="section-head">
-            <h2>已下载</h2>
-            <input id="search" type="search" placeholder="搜索作者 / 文案 / ID" />
-          </div>
-          <div id="library" class="library"></div>
-          <p id="libEmpty" class="empty">这里会列出下过的视频，点封面就能播放。</p>
-        </section>
+          <section class="page" data-page="watch" id="page-watch" hidden>
+            <div class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>每日追剧</h2>
+                  <p id="watchMeta" class="watch-meta">全集会写进网盘「追剧汇总」，下次只扫还在更新的和新目录。</p>
+                </div>
+                <div class="section-actions wrap">
+                  <label class="check-row compact">
+                    <input id="watchEnabled" type="checkbox" />
+                    启用定时
+                  </label>
+                  <label class="field compact">
+                    每天
+                    <select id="watchHour"></select>
+                  </label>
+                  <button id="watchCheck" class="primary" type="button">立即检测</button>
+                </div>
+              </div>
+              <div class="watch-toolbar">
+                <button id="watchInstall" class="ghost" type="button">启用后台</button>
+                <button id="watchUninstall" class="text-btn" type="button" hidden>停用后台</button>
+                <span id="watchService" class="watch-service"></span>
+              </div>
+            </div>
+            <div id="watches" class="watches"></div>
+            <p id="watchesEmpty" class="empty">点「立即检测」会扫网盘更新中的剧。全集记在 /AI 漫剧/追剧汇总.json。</p>
+          </section>
+
+          <section class="page" data-page="library" id="page-library" hidden>
+            <div class="section-head">
+              <h2>已下载</h2>
+              <input id="search" type="search" placeholder="搜索作者 / 文案 / ID" />
+            </div>
+            <div id="library" class="library"></div>
+            <p id="libEmpty" class="empty">这里会列出下过的视频，点封面就能播放。</p>
+          </section>
+
+          <section class="page" data-page="settings" id="page-settings" hidden>
+            <div class="settings-grid">
+              <article class="panel">
+                <h2>保存目录</h2>
+                <p class="help">下载文件落到这个目录。追剧传完网盘后会删本机这一集。</p>
+                <div class="row">
+                  <span id="outDir" class="path grow" title="保存目录">—</span>
+                  <button id="pickDir" class="ghost" type="button">选择目录</button>
+                  <button id="openDir" class="ghost" type="button">在访达中显示</button>
+                </div>
+              </article>
+              <article class="panel">
+                <h2>下载代理</h2>
+                <p class="help">黄果 / 海角需要本机代理。填 system、direct，或 http://127.0.0.1:7890。</p>
+                <div class="proxy-row">
+                  <label class="field grow">
+                    代理
+                    <input
+                      id="proxy"
+                      type="text"
+                      spellcheck="false"
+                      autocomplete="off"
+                      placeholder="system / direct / http://127.0.0.1:7890"
+                    />
+                  </label>
+                  <button id="proxyApply" class="ghost" type="button">保存</button>
+                  <button id="proxyTest" class="ghost" type="button">测试</button>
+                </div>
+                <p id="proxyStatus" class="proxy-status">当前：系统环境</p>
+              </article>
+              <article class="panel">
+                <h2>后台常驻</h2>
+                <p class="help">启用后关浏览器也会继续追剧。这里和「追剧」页是同一组开关。</p>
+                <p id="settingsService" class="watch-service">打开「追剧」页可以启用或停用后台。</p>
+              </article>
+            </div>
+          </section>
+        </main>
       </div>
     </div>
 
@@ -149,7 +240,7 @@
     <dialog id="baiduDialog" class="baidu-dialog">
       <h3>下载后上传到百度网盘？</h3>
       <p id="baiduDialogCount"></p>
-      <p>每集下载完成后自动上传到 <code>/AI 漫剧/剧名/</code>，网盘里已有且大小一致的会跳过。</p>
+      <p>每集下载完成后自动上传到 <code>/AI 漫剧/剧名/</code>，网盘里已有且大小一致的会跳过。追剧任务传完会删掉本机这一集。</p>
       <p id="baiduDialogAccount">正在检查网盘账号…</p>
       <div class="baidu-dialog-actions">
         <button class="ghost" type="button" data-choice="cancel">取消</button>
@@ -158,6 +249,6 @@
       </div>
     </dialog>
 
-    <script src="/app.js?v=20261205a"></script>
+    <script src="/app.js?v=20261220j"></script>
   </body>
 </html>

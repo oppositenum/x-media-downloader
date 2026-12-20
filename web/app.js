@@ -1,9 +1,19 @@
 const $ = (id) => document.getElementById(id);
 
+const PAGES = {
+  download: { title: "下载", desc: "粘贴链接或关键词，搜索结果在本页完整列出。" },
+  jobs: { title: "任务", desc: "下载、上传进度都在这里，不会被其它功能挡住。" },
+  watch: { title: "追剧", desc: "启用、暂停、触发时间和每部剧的状态都在这一页。" },
+  library: { title: "片库", desc: "本机已下载的视频，点封面播放。" },
+  settings: { title: "设置", desc: "保存目录、代理和后台常驻。" },
+};
+
 const state = {
+  page: "download",
   jobs: [],
   library: [],
-  settings: { out_dir: "", quality: "best", proxy: "system", proxy_label: "" },
+  watches: [],
+  settings: { out_dir: "", quality: "best", proxy: "system", proxy_label: "", watch_hour: 9, watch_enabled: true, watch_last_date: "", service: {} },
   playing: null,
   hg: { source: "huangguo", query: "", label: "", page: 1, pages: 1, items: [], picked: new Set() },
 };
@@ -51,7 +61,60 @@ function applyState(payload) {
   if (payload.settings) state.settings = payload.settings;
   if (payload.jobs) state.jobs = payload.jobs;
   if (payload.library) state.library = payload.library;
+  if (payload.watches) state.watches = payload.watches;
   render();
+}
+
+function setHint(text, ok) {
+  const nodes = [$("pageHint"), $("composerHint")].filter(Boolean);
+  for (const el of nodes) {
+    el.textContent = text || "";
+    el.classList.toggle("ok", Boolean(ok) && Boolean(text));
+  }
+}
+
+function showPage(name) {
+  const page = PAGES[name] ? name : "download";
+  state.page = page;
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.classList.toggle("is-active", btn.dataset.page === page);
+  });
+  document.querySelectorAll(".page").forEach((el) => {
+    const on = el.dataset.page === page;
+    el.classList.toggle("is-active", on);
+    el.hidden = !on;
+  });
+  if ($("pageTitle")) $("pageTitle").textContent = PAGES[page].title;
+  if ($("pageDesc")) $("pageDesc").textContent = PAGES[page].desc;
+  try {
+    history.replaceState(null, "", `#${page}`);
+  } catch {
+    /* ignore */
+  }
+}
+
+function renderNav() {
+  const running = jobCounts().running;
+  const watching = state.watches.filter((item) => item.enabled).length;
+  const lib = state.library.length;
+  const setBadge = (id, n) => {
+    const el = $(id);
+    if (!el) return;
+    el.hidden = !n;
+    el.textContent = String(n);
+  };
+  setBadge("navJobs", running);
+  setBadge("navWatch", watching);
+  setBadge("navLibrary", lib);
+  if ($("sidebarProxy")) {
+    $("sidebarProxy").textContent = `代理：${state.settings.proxy_label || state.settings.proxy || "系统环境"}`;
+  }
+  if ($("settingsService")) {
+    const svc = state.settings.service || {};
+    if (svc.running) $("settingsService").textContent = "后台已在跑，关页面也会追。到「追剧」页可以停用。";
+    else if (svc.installed) $("settingsService").textContent = "后台已安装，开机自启。到「追剧」页可以停用。";
+    else $("settingsService").textContent = "后台未启用。到「追剧」页点「启用后台」。";
+  }
 }
 
 function upsertJob(job) {
@@ -59,6 +122,7 @@ function upsertJob(job) {
   if (i >= 0) state.jobs[i] = job;
   else state.jobs.unshift(job);
   renderJobs();
+  renderNav();
 }
 
 function render() {
@@ -72,7 +136,15 @@ function render() {
     $("proxyStatus").textContent = `当前：${state.settings.proxy_label || "系统环境"}`;
     $("proxyStatus").classList.remove("ok", "bad");
   }
+  if ($("watchHour") && document.activeElement !== $("watchHour") && Number.isFinite(Number(state.settings.watch_hour))) {
+    $("watchHour").value = String(state.settings.watch_hour);
+  }
+  if ($("watchEnabled") && document.activeElement !== $("watchEnabled")) {
+    $("watchEnabled").checked = state.settings.watch_enabled !== false;
+  }
+  renderNav();
   renderJobs();
+  renderWatches();
   renderLibrary();
 }
 
@@ -141,6 +213,83 @@ function renderJobs() {
           ${canRetry ? `<button class="ghost" data-retry="${job.id}">重试</button>` : ""}
           ${canCancel ? `<button class="ghost" data-cancel="${job.id}">取消</button>` : ""}
         </div>
+      </div>
+    `;
+    box.appendChild(el);
+  }
+}
+
+function fmtCheckTime(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return "尚未检测";
+  const d = new Date(n * 1000);
+  const pad = (x) => String(x).padStart(2, "0");
+  return `${d.getMonth() + 1}/${d.getDate()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function watchStatus(item) {
+  if (item.error) return item.error;
+  if (item.cloud_status === "complete" || (item.complete && !item.enabled)) {
+    return item.badge ? `${item.badge}，网盘已标记全集` : "网盘已标记全集，下次跳过";
+  }
+  if (item.complete) return item.badge || "已完结";
+  const listed = item.listed || 0;
+  const cloud = item.cloud || 0;
+  const local = item.local || 0;
+  const total = item.total || listed;
+  const badge = item.badge || (listed ? `更新至${listed}集` : "连载中");
+  const extra = listed && total && listed !== total ? `（已出 ${listed}）` : "";
+  const kept = item.baidu ? `网盘 ${cloud}` : `本地 ${local}`;
+  return `${badge} · ${kept}/${total || "?"}${extra}`;
+}
+
+function renderWatches() {
+  const box = $("watches");
+  const empty = $("watchesEmpty");
+  const meta = $("watchMeta");
+  if (!box) return;
+  const hour = Number(state.settings.watch_hour);
+  const hourLabel = Number.isFinite(hour) ? `${String(hour).padStart(2, "0")}:00` : "09:00";
+  const on = state.settings.watch_enabled !== false;
+  const last = state.settings.watch_last_date ? `上次定时 ${state.settings.watch_last_date}` : "今天还没跑过定时";
+  const svc = state.settings.service || {};
+  if (meta) {
+    const run = on ? `每天 ${hourLabel} 只扫网盘「更新中」和新目录` : "定时已暂停，不会自动检测";
+    meta.textContent = `${run}。全集写进 /AI 漫剧/追剧汇总.json，下次跳过。${last}。`;
+  }
+  const svcEl = $("watchService");
+  const installBtn = $("watchInstall");
+  const uninstallBtn = $("watchUninstall");
+  if (svcEl) {
+    svcEl.classList.toggle("ok", Boolean(svc.running || svc.installed));
+    if (svc.running) svcEl.textContent = "后台已在跑，关页面也会追";
+    else if (svc.deferred) svcEl.textContent = "后台已登记，关掉这个窗口后系统会接管";
+    else if (svc.installed) svcEl.textContent = "后台已安装，开机自启";
+    else svcEl.textContent = "后台未启用，关这个进程定时会停";
+  }
+  if (installBtn) installBtn.hidden = Boolean(svc.installed);
+  if (uninstallBtn) uninstallBtn.hidden = !svc.installed;
+  box.innerHTML = "";
+  empty.hidden = state.watches.length > 0;
+  for (const item of state.watches) {
+    const el = document.createElement("article");
+    el.className = `watch-card${item.enabled ? "" : " off"}`;
+    const cover = item.cover
+      ? item.cover
+      : item.thumbnail
+        ? `/api/huangguo-cover?url=${encodeURIComponent(item.thumbnail)}`
+        : "";
+    el.innerHTML = `
+      ${cover ? `<img alt="" src="${escapeAttr(cover)}" />` : `<div class="watch-ph"></div>`}
+      <div class="watch-body">
+        <strong>${escapeHtml(item.title || item.video_id)}</strong>
+        <p>${escapeHtml(watchStatus(item))}</p>
+        <p class="watch-sub">${item.last_new ? `上次补 ${item.last_new} 集 · ` : ""}${fmtCheckTime(item.last_check)}</p>
+      </div>
+      <div class="watch-actions">
+        <button class="text-btn" data-watch-check="${escapeAttr(item.url)}">检测</button>
+        <button class="text-btn" data-watch-toggle="${escapeAttr(item.url)}">${item.enabled ? "暂停" : "恢复"}</button>
+        <button class="text-btn" data-watch-del="${escapeAttr(item.url)}">移除</button>
       </div>
     `;
     box.appendChild(el);
@@ -258,6 +407,18 @@ function connectEvents() {
     }
     if (msg.type === "hello" && msg.state) applyState(msg.state);
     if (msg.type === "job" && msg.job) upsertJob(msg.job);
+    if (msg.type === "watches") {
+      if (msg.watches) state.watches = msg.watches;
+      if (msg.settings) state.settings = msg.settings;
+      renderWatches();
+      renderNav();
+      if ($("watchHour") && document.activeElement !== $("watchHour") && Number.isFinite(Number(state.settings.watch_hour))) {
+        $("watchHour").value = String(state.settings.watch_hour);
+      }
+      if ($("watchEnabled") && document.activeElement !== $("watchEnabled")) {
+        $("watchEnabled").checked = state.settings.watch_enabled !== false;
+      }
+    }
     if (msg.type === "library" || msg.type === "jobs-cleared") {
       api("/api/state").then(applyState).catch(() => {});
     }
@@ -279,10 +440,42 @@ function keywordSearchQuery(text) {
   return { source, query: raw };
 }
 
+function watchOnDownload() {
+  return Boolean($("watchOnDownload") && $("watchOnDownload").checked);
+}
+
+function syncWatchOnDownloadRow() {
+  const row = $("watchRow");
+  const box = $("watchOnDownload");
+  if (!row || !box) return;
+  const huangguo = (($("searchSource") && $("searchSource").value) || state.hg.source) === "huangguo";
+  row.hidden = !huangguo;
+  if (box.dataset.ready) return;
+  box.checked = localStorage.getItem("xdl-watch-on-download") !== "0";
+  box.dataset.ready = "1";
+}
+
+function renderHgSearchMeta() {
+  const hg = state.hg;
+  const pageCount = hg.items.filter((item) => hg.picked.has(item.url)).length;
+  $("hgSearchMeta").textContent = hg.items.length ? `本页 ${hg.items.length} 部，已选 ${hg.picked.size}` : "没有结果";
+  $("hgPage").textContent = `${hg.page} / ${hg.pages}`;
+  $("hgPrev").disabled = hg.page <= 1;
+  $("hgNext").disabled = hg.page >= hg.pages;
+  $("hgDownload").disabled = hg.picked.size === 0;
+  const action = hg.source === "huangguo" ? "下载所选全集" : "下载所选";
+  $("hgDownload").textContent = hg.picked.size ? `${action}（${hg.picked.size}）` : action;
+  const selectBtn = $("hgSelectPage");
+  if (selectBtn && hg.items.length) {
+    selectBtn.textContent = pageCount === hg.items.length ? "取消本页" : "全选本页";
+  }
+}
+
 function renderHgSearch() {
   const box = $("hgSearch");
   const list = $("hgResults");
   const hg = state.hg;
+  syncWatchOnDownloadRow();
   if (!hg.items.length && !hg.query) {
     box.hidden = true;
     return;
@@ -292,17 +485,13 @@ function renderHgSearch() {
   const shown = hg.label || hg.query;
   $("hgSearchTitle").textContent = shown ? `${label}「${shown}」` : `${label}搜索`;
   $("hgSearchTitle").title = hg.query || "";
-  $("hgSearchMeta").textContent = hg.items.length ? `本页 ${hg.items.length} 部，已选 ${hg.picked.size}` : "没有结果";
-  $("hgPage").textContent = `${hg.page} / ${hg.pages}`;
-  $("hgPrev").disabled = hg.page <= 1;
-  $("hgNext").disabled = hg.page >= hg.pages;
-  $("hgDownload").disabled = hg.picked.size === 0;
-  const action = hg.source === "huangguo" ? "下载所选全集" : "下载所选";
-  $("hgDownload").textContent = hg.picked.size ? `${action}（${hg.picked.size}）` : action;
+  renderHgSearchMeta();
+  const scrollTop = list.scrollTop;
   list.innerHTML = "";
   for (const item of hg.items) {
-    const el = document.createElement("label");
+    const el = document.createElement("div");
     el.className = `hg-card${hg.picked.has(item.url) ? " picked" : ""}`;
+    el.dataset.hgCard = item.url;
     const cover = !item.cover
       ? ""
       : hg.source === "huangguo"
@@ -316,13 +505,26 @@ function renderHgSearch() {
     `;
     list.appendChild(el);
   }
+  list.scrollTop = scrollTop;
+}
+
+function setHgPicked(url, on) {
+  if (on) state.hg.picked.add(url);
+  else state.hg.picked.delete(url);
+  const cards = document.querySelectorAll(".hg-card[data-hg-card]");
+  for (const card of cards) {
+    if (card.dataset.hgCard !== url) continue;
+    card.classList.toggle("picked", on);
+    const box = card.querySelector("[data-hg-url]");
+    if (box) box.checked = on;
+    break;
+  }
+  renderHgSearchMeta();
 }
 
 async function runHgSearch(query, page, source) {
-  const hint = $("composerHint");
   const channel = source || state.hg.source || "huangguo";
-  hint.textContent = channel === "eve568" ? "正在搜索 eve568…" : "正在搜索黄果短剧…";
-  hint.classList.remove("ok");
+  setHint(channel === "eve568" ? "正在搜索 eve568…" : "正在搜索黄果短剧…");
   state.hg.source = channel;
   if (query !== state.hg.query) state.hg.label = "";
   state.hg.query = query;
@@ -340,11 +542,10 @@ async function runHgSearch(query, page, source) {
     state.hg.page = data.page || 1;
     state.hg.pages = data.pages || 1;
     state.hg.items = data.items || [];
-    hint.textContent = `找到结果，勾选后再下载。共 ${state.hg.pages} 页。`;
-    hint.classList.add("ok");
+    setHint(`找到结果，勾选后再下载。共 ${state.hg.pages} 页。`, true);
     renderHgSearch();
   } catch (err) {
-    hint.textContent = err.message;
+    setHint(err.message);
     state.hg.items = [];
     renderHgSearch();
   }
@@ -352,50 +553,59 @@ async function runHgSearch(query, page, source) {
 
 $("download").addEventListener("click", async () => {
   const text = $("urls").value.trim();
-  $("composerHint").textContent = "";
-  $("composerHint").classList.remove("ok");
+  setHint("");
   if (!text) {
-    $("composerHint").textContent = "先贴一条链接，或直接贴名字做 eve568 搜索。黄果关键词会先列出封面再选。";
+    setHint("先贴一条链接，或直接贴名字做搜索。黄果关键词会先列出封面再选。");
     return;
   }
   const picked = keywordSearchQuery(text);
   if (picked) {
     state.hg.picked = new Set();
     state.hg.source = picked.source;
+    showPage("download");
     await runHgSearch(picked.query, 1, picked.source);
     return;
   }
   $("download").disabled = true;
   try {
-    await api("/api/download", { text, quality: $("quality").value });
+    const watch = watchOnDownload();
+    await api("/api/download", {
+      text,
+      quality: $("quality").value,
+      watch,
+      baidu: watch,
+    });
     $("urls").value = "";
+    showPage("jobs");
   } catch (err) {
-    $("composerHint").textContent = err.message;
+    setHint(err.message);
   } finally {
     $("download").disabled = false;
   }
 });
 
+$("hgResults").addEventListener("click", (ev) => {
+  if (ev.target.closest("input")) return;
+  const card = ev.target.closest(".hg-card");
+  if (!card) return;
+  const box = card.querySelector("[data-hg-url]");
+  if (!box) return;
+  setHgPicked(box.dataset.hgUrl, !box.checked);
+});
+
 $("hgResults").addEventListener("change", (ev) => {
   const box = ev.target.closest("[data-hg-url]");
   if (!box) return;
-  if (box.checked) state.hg.picked.add(box.dataset.hgUrl);
-  else state.hg.picked.delete(box.dataset.hgUrl);
-  renderHgSearch();
+  setHgPicked(box.dataset.hgUrl, box.checked);
 });
 
 $("hgSelectPage").addEventListener("click", () => {
-  const allPicked = state.hg.items.every((item) => state.hg.picked.has(item.url));
-  for (const item of state.hg.items) {
-    if (allPicked) state.hg.picked.delete(item.url);
-    else state.hg.picked.add(item.url);
-  }
-  renderHgSearch();
+  const allPicked = state.hg.items.length && state.hg.items.every((item) => state.hg.picked.has(item.url));
+  for (const item of state.hg.items) setHgPicked(item.url, !allPicked);
 });
 
 $("hgClearPick").addEventListener("click", () => {
-  state.hg.picked = new Set();
-  renderHgSearch();
+  for (const url of [...state.hg.picked]) setHgPicked(url, false);
 });
 
 $("hgPrev").addEventListener("click", () => {
@@ -455,19 +665,25 @@ $("hgDownload").addEventListener("click", async () => {
     if (choice === "cancel") return;
     baidu = choice === "upload";
   }
+  const watchAll = watchOnDownload() && state.hg.source === "huangguo";
   $("hgDownload").disabled = true;
-  $("composerHint").textContent = "";
-  $("composerHint").classList.remove("ok");
+  setHint("");
   try {
-    await api("/api/download", { text: urls.join("\n"), quality: $("quality").value, baidu });
+    await api("/api/download", {
+      text: urls.join("\n"),
+      quality: $("quality").value,
+      baidu: baidu || watchAll,
+      watch: watchAll,
+    });
     let note = state.hg.source === "huangguo" ? "每部下载全集" : "按所选条目下载";
-    if (baidu) note += "，下载完自动上传网盘";
-    $("composerHint").textContent = `已加入 ${urls.length} 部，${note}。`;
-    $("composerHint").classList.add("ok");
+    if (baidu) note += "，下载完上传网盘并删本地";
+    if (watchAll) note += `，${urls.length} 部加入每日追剧（对照网盘补缺）`;
+    setHint(`已加入 ${urls.length} 部，${note}。`, true);
     state.hg.picked = new Set();
     renderHgSearch();
+    showPage("jobs");
   } catch (err) {
-    $("composerHint").textContent = err.message;
+    setHint(err.message);
     $("hgDownload").disabled = false;
   }
 });
@@ -480,8 +696,17 @@ $("quality").addEventListener("change", () => {
   api("/api/settings", { quality: $("quality").value }).catch(() => {});
 });
 
+if ($("watchOnDownload")) {
+  $("watchOnDownload").addEventListener("change", () => {
+    localStorage.setItem("xdl-watch-on-download", watchOnDownload() ? "1" : "0");
+  });
+}
+if ($("searchSource")) {
+  $("searchSource").addEventListener("change", syncWatchOnDownloadRow);
+}
+
 async function saveProxy() {
-  $("composerHint").textContent = "";
+  setHint("");
   $("proxyStatus").dataset.locked = "";
   try {
     const data = await api("/api/settings", { proxy: $("proxy").value.trim() || "system" });
@@ -489,8 +714,9 @@ async function saveProxy() {
     $("proxy").value = state.settings.proxy || "system";
     $("proxyStatus").textContent = `当前：${state.settings.proxy_label || "系统环境"}`;
     $("proxyStatus").classList.remove("ok", "bad");
+    renderNav();
   } catch (err) {
-    $("composerHint").textContent = err.message;
+    setHint(err.message);
   }
 }
 
@@ -502,7 +728,7 @@ $("proxy").addEventListener("keydown", (ev) => {
   }
 });
 $("proxyTest").addEventListener("click", async () => {
-  $("composerHint").textContent = "";
+  setHint("");
   $("proxyTest").disabled = true;
   $("proxyStatus").textContent = "正在测试代理…";
   $("proxyStatus").classList.remove("ok", "bad");
@@ -533,19 +759,111 @@ $("proxyTest").addEventListener("click", async () => {
 
 $("search").addEventListener("input", renderLibrary);
 $("retryFailed").addEventListener("click", async () => {
-  const hint = $("composerHint");
-  hint.textContent = "";
-  hint.classList.remove("ok");
+  setHint("");
   try {
     const data = await api("/api/retry-failed", {});
     const n = data.count || (data.jobs || []).length;
-    hint.textContent = n ? `已重新入队 ${n} 条失败任务` : "没有失败任务";
-    if (n) hint.classList.add("ok");
+    setHint(n ? `已重新入队 ${n} 条失败任务` : "没有失败任务", Boolean(n));
   } catch (err) {
-    hint.textContent = err.message;
+    setHint(err.message);
   }
 });
 $("clearDone").addEventListener("click", () => api("/api/clear-done").catch(() => {}));
+
+(function fillWatchHour() {
+  const sel = $("watchHour");
+  if (!sel || sel.options.length) return;
+  for (let h = 0; h < 24; h += 1) {
+    const opt = document.createElement("option");
+    opt.value = String(h);
+    opt.textContent = `${String(h).padStart(2, "0")}:00`;
+    sel.appendChild(opt);
+  }
+  sel.value = "9";
+})();
+
+$("watchHour").addEventListener("change", () => {
+  api("/api/settings", { watch_hour: Number($("watchHour").value) }).then((data) => {
+    if (data.settings) state.settings = data.settings;
+    renderWatches();
+  }).catch((err) => {
+    setHint(err.message);
+  });
+});
+
+$("watchEnabled").addEventListener("change", () => {
+  api("/api/settings", { watch_enabled: $("watchEnabled").checked }).then((data) => {
+    if (data.settings) state.settings = data.settings;
+    renderWatches();
+  }).catch((err) => {
+    setHint(err.message);
+    $("watchEnabled").checked = state.settings.watch_enabled !== false;
+  });
+});
+
+function applyServiceResult(data) {
+  if (data.settings) state.settings = data.settings;
+  if (data.service) state.settings.service = data.service;
+  renderWatches();
+}
+
+$("watchInstall").addEventListener("click", async () => {
+  setHint("");
+  $("watchInstall").disabled = true;
+  try {
+    const port = Number(window.location.port) || 50000;
+    const data = await api("/api/watch", { action: "install-service", port });
+    applyServiceResult(data);
+    setHint(
+      data.service && data.service.deferred
+        ? "后台已登记。关掉这个窗口后系统会接管，之后不用一直开着。"
+        : "后台已启用，关页面、关机再开也会继续追剧。",
+      true
+    );
+  } catch (err) {
+    setHint(err.message);
+  } finally {
+    $("watchInstall").disabled = false;
+  }
+});
+
+$("watchUninstall").addEventListener("click", async () => {
+  setHint("");
+  try {
+    const data = await api("/api/watch", { action: "uninstall-service" });
+    applyServiceResult(data);
+    setHint("后台已停用。这个窗口关掉后定时不会再跑。");
+  } catch (err) {
+    setHint(err.message);
+  }
+});
+
+$("watchCheck").addEventListener("click", async () => {
+  $("watchCheck").disabled = true;
+  setHint("正在扫网盘更新中的剧，目录大时会等一会儿…");
+  try {
+    const data = await api("/api/watch", { action: "check" });
+    if (data.watches) state.watches = data.watches;
+    if (data.settings) state.settings = data.settings;
+    renderWatches();
+    renderNav();
+    if (data.busy) setHint("正在检测中，稍后再看。网盘目录比较大时会等一会儿。");
+    else {
+      const extra = [];
+      if (data.scanned) extra.push(`扫目录 ${data.scanned}`);
+      if (data.skipped) extra.push(`跳过全集 ${data.skipped}`);
+      if (data.imported) extra.push(`新纳入 ${data.imported}`);
+      if (data.complete) extra.push(`汇总全集 ${data.complete}`);
+      if (data.updating) extra.push(`更新中 ${data.updating}`);
+      const suffix = extra.length ? `（${extra.join("，")}）` : "";
+      setHint(`检测 ${data.checked || 0} 部，新入队 ${data.queued || 0} 集${data.errors ? `，失败 ${data.errors}` : ""}${suffix}。`, true);
+    }
+  } catch (err) {
+    setHint(err.message);
+  } finally {
+    $("watchCheck").disabled = false;
+  }
+});
 $("openDir").addEventListener("click", () => api("/api/open", { folder: true }).catch(() => {}));
 $("pickDir").addEventListener("click", async () => {
   const data = await api("/api/pick-dir").catch(() => null);
@@ -557,12 +875,51 @@ $("pickDir").addEventListener("click", async () => {
 });
 
 document.addEventListener("click", async (ev) => {
-  const t = ev.target.closest("[data-play],[data-cancel],[data-retry],[data-open],[data-del],[data-close]");
+  const t = ev.target.closest("[data-play],[data-cancel],[data-retry],[data-open],[data-del],[data-close],[data-watch-check],[data-watch-toggle],[data-watch-del]");
   if (!t) return;
   if (t.dataset.close) return closePlayer();
   if (t.dataset.play) return openPlayer(t.dataset.play);
+  if (t.dataset.watchCheck) {
+    return api("/api/watch", { action: "check", url: t.dataset.watchCheck })
+      .then((data) => {
+        if (data.watches) state.watches = data.watches;
+        renderWatches();
+        setHint(data.busy ? "正在检测中" : `新入队 ${data.queued || 0} 集`, true);
+      })
+      .catch((err) => {
+        setHint(err.message);
+      });
+  }
+  if (t.dataset.watchToggle) {
+    const item = state.watches.find((w) => w.url === t.dataset.watchToggle);
+    return api("/api/watch", {
+      action: "update",
+      url: t.dataset.watchToggle,
+      enabled: !(item && item.enabled),
+    })
+      .then((data) => {
+        if (data.watches) state.watches = data.watches;
+        renderWatches();
+        renderNav();
+      })
+      .catch((err) => {
+        setHint(err.message);
+      });
+  }
+  if (t.dataset.watchDel) {
+    if (!confirm("从追剧列表移除这部剧？已下载的文件不会删。")) return;
+    return api("/api/watch", { action: "remove", url: t.dataset.watchDel })
+      .then((data) => {
+        if (data.watches) state.watches = data.watches;
+        renderWatches();
+        renderNav();
+      })
+      .catch((err) => {
+        setHint(err.message);
+      });
+  }
   if (t.dataset.retry) return api("/api/retry-failed", { id: t.dataset.retry }).catch((err) => {
-    $("composerHint").textContent = err.message;
+    setHint(err.message);
   });
   if (t.dataset.cancel) return api("/api/cancel", { id: t.dataset.cancel }).catch(() => {});
   if (t.dataset.open) return api("/api/open", { filename: t.dataset.open }).catch(() => {});
@@ -596,7 +953,16 @@ document.addEventListener("keydown", (ev) => {
   }
 });
 
+$("nav").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("[data-page]");
+  if (btn) showPage(btn.dataset.page);
+});
+
+const startPage = (location.hash || "").replace(/^#/, "");
+showPage(PAGES[startPage] ? startPage : "download");
+syncWatchOnDownloadRow();
+
 api("/api/state").then(applyState).catch((err) => {
-  $("composerHint").textContent = err.message;
+  setHint(err.message);
 });
 connectEvents();

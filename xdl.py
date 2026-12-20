@@ -35,7 +35,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 XH_GET_VIDEO_URL = Path("/Volumes/xinba/10_Projects/Active/oppositenum/xh/get_video_url.py")
 XH_DEFAULT_LOGIN_ID = "a10006"
@@ -45,6 +45,34 @@ USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+# LaunchAgent / GUI apps often get PATH=/usr/bin:/bin, so Homebrew ffmpeg is invisible.
+_EXTRA_BIN_DIRS = (
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    "/usr/local/sbin",
+    str(Path.home() / ".local" / "bin"),
+)
+
+
+def ensure_tool_path() -> None:
+    parts = [p for p in (os.environ.get("PATH") or "").split(":") if p]
+    extra = [p for p in _EXTRA_BIN_DIRS if p and Path(p).is_dir() and p not in parts]
+    if extra:
+        os.environ["PATH"] = ":".join(extra + parts)
+
+
+def find_tool(name: str) -> Optional[str]:
+    ensure_tool_path()
+    found = shutil.which(name)
+    if found:
+        return found
+    for folder in _EXTRA_BIN_DIRS:
+        cand = Path(folder) / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
 
 TWEET_URL_RE = re.compile(
     r"(?:https?://)?(?:www\.|mobile\.)?"
@@ -78,6 +106,12 @@ HUANGGUO_SEARCH_RE = re.compile(
 )
 HUANGGUO_IMAGE_KEY = b"f5d965df75336270"
 HUANGGUO_IMAGE_IV = b"97b60394abc2fbe1"
+HUANGGUO_IMAGE_HOSTS = (
+    "pic.hfdqcn.cn",
+    "expose.eisees.com",
+)
+HUANGGUO_FULL_EP_RE = re.compile(r"全\s*(\d+)\s*集")
+HUANGGUO_UPDATE_EP_RE = re.compile(r"(?:更新至|更新到|连载至)\s*第?\s*(\d+)\s*集")
 EVE568_PLAY_RE = re.compile(
     r"(?:https?://)?(?:www\.)?([a-zA-Z0-9.-]+)/v/"
     r"(adult-long-video|adult-short-video|movie|tv)/play/"
@@ -809,7 +843,7 @@ def build_filename(video: TweetVideo, fmt: VideoFormat, index: int, total: int) 
 
 
 def yt_dlp_path() -> Optional[str]:
-    return shutil.which("yt-dlp")
+    return find_tool("yt-dlp")
 
 
 def download_with_ytdlp(url: str, dest: Path) -> None:
@@ -1290,7 +1324,7 @@ def aes128_decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
 
 
 def _aes128_decrypt_openssl(data: bytes, key: bytes, iv: bytes) -> bytes:
-    openssl = shutil.which("openssl")
+    openssl = find_tool("openssl")
     if not openssl:
         raise RuntimeError("HLS 解密需要 openssl，或 pip3 install cryptography")
     proc = subprocess.run(
@@ -1411,7 +1445,7 @@ def resolve_hls_playlist(m3u8_url: str, referer: str = "") -> dict:
 
 
 def remux_ts_to_mp4(ts_path: Path, dest: Path) -> None:
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("HLS 转 MP4 需要本机 ffmpeg")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1437,7 +1471,7 @@ def remux_ts_to_mp4(ts_path: Path, dest: Path) -> None:
 
 
 def _transcode_ts_to_mp4(ts_path: Path, dest: Path) -> None:
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = find_tool("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("HLS 转 MP4 需要本机 ffmpeg")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2008,6 +2042,98 @@ def huangguo_video_episode_ids(page_url: str) -> list[int]:
     return ids or [1]
 
 
+def huangguo_series_url(page_url: str) -> str:
+    host, video_id, _ep = huangguo_video_parts(page_url)
+    return f"https://{host}/video/{video_id}/"
+
+
+def huangguo_badge_info(text: str) -> dict[str, Any]:
+    """Parse listing badges like 全20集 / 更新至3集."""
+    raw = html_lib.unescape((text or "")).strip()
+    compact = re.sub(r"\s+", "", raw)
+    m = HUANGGUO_FULL_EP_RE.search(compact)
+    if m:
+        total = int(m.group(1))
+        return {"badge": f"全{total}集", "complete": True, "total": total}
+    m = HUANGGUO_UPDATE_EP_RE.search(compact)
+    if m:
+        total = int(m.group(1))
+        return {"badge": f"更新至{total}集", "complete": False, "total": total}
+    if "完结" in compact and "未完结" not in compact:
+        n = re.search(r"(\d+)集", compact)
+        total = int(n.group(1)) if n else 0
+        return {"badge": raw or "已完结", "complete": True, "total": total}
+    n = re.search(r"(\d+)集", compact)
+    if n:
+        return {"badge": raw, "complete": False, "total": int(n.group(1))}
+    return {"badge": raw, "complete": False, "total": 0}
+
+
+def _huangguo_badge_text_from_html(html: str) -> str:
+    text = html_lib.unescape(html or "")
+    compact = re.sub(r"\s+", "", text)
+    m = HUANGGUO_FULL_EP_RE.search(compact)
+    if m:
+        return m.group(0)
+    m = HUANGGUO_UPDATE_EP_RE.search(compact)
+    if m:
+        return m.group(0)
+    for pat in (
+        r'class="[^"]*hg-[^"]*episode[^"]*"[^>]*>([^<]+)',
+        r'class="[^"]*episode[^"]*"[^>]*>([^<]+)',
+        r'class="[^"]*ep-status[^"]*"[^>]*>([^<]+)',
+    ):
+        hit = re.search(pat, html, re.I)
+        if hit:
+            value = html_lib.unescape(hit.group(1)).strip()
+            if value:
+                return value
+    return ""
+
+
+def huangguo_video_progress(page_url: str) -> dict[str, Any]:
+    """Series page: listed episodes plus 全xx集 / 更新至n集 badge."""
+    host, video_id, _ep = huangguo_video_parts(page_url)
+    page = f"https://{host}/video/{video_id}/"
+    html = fetch_html_bytes(page, referer=page).decode("utf-8", "replace")
+    ids = sorted({int(x) for x in re.findall(r'data-ep-id="(\d+)"', html)}) or [1]
+    raw_title = _text_from_html(html, r"<h1[^>]*>(.*?)</h1>") or _text_from_html(
+        html, r"<title[^>]*>(.*?)</title>"
+    )
+    title = re.sub(r"[-_|].*$", "", raw_title).strip() or f"黄果短剧-{video_id}"
+    thumb = _text_from_html(html, r'property="og:image"[^>]*content="([^"]+)"')
+    info = huangguo_badge_info(_huangguo_badge_text_from_html(html))
+    listed = len(ids)
+    total = int(info.get("total") or 0)
+    complete = bool(info.get("complete")) and (not total or listed >= total)
+    return {
+        "host": host,
+        "video_id": str(video_id),
+        "url": page,
+        "title": title,
+        "thumbnail": thumb,
+        "episode_ids": ids,
+        "listed": listed,
+        "badge": info.get("badge") or "",
+        "complete": complete,
+        "total": total,
+    }
+
+
+def local_huangguo_episode_ids(root: Path, video_id: str) -> list[int]:
+    """Episode numbers already saved under the download root (any drama folder)."""
+    vid = str(video_id or "").strip()
+    if not vid or not root.exists():
+        return []
+    pat = re.compile(rf"-{re.escape(vid)}-ep(\d+)\.mp4$", re.I)
+    found: set[int] = set()
+    for path in root.rglob("*.mp4"):
+        m = pat.search(path.name)
+        if m and path.is_file() and path.stat().st_size > 0:
+            found.add(int(m.group(1)))
+    return sorted(found)
+
+
 def huangguo_video_meta(page_url: str) -> dict[str, str]:
     host, video_id, _ep = huangguo_video_parts(page_url)
     page = f"https://{host}/video/{video_id}/"
@@ -2057,6 +2183,10 @@ def fetch_huangguo_episode_playback(page_url: str, episode: int) -> dict:
 
 
 def decrypt_huangguo_image(data: bytes) -> bytes:
+    if not data:
+        raise RuntimeError("封面数据太短")
+    if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:4] == b"RIFF":
+        return data
     if len(data) < 16:
         raise RuntimeError("封面数据太短")
     aligned = data[: len(data) - (len(data) % 16)]
@@ -2066,6 +2196,53 @@ def decrypt_huangguo_image(data: bytes) -> bytes:
     if plain[:3] != b"\xff\xd8\xff" and plain[:8] != b"\x89PNG\r\n\x1a\n" and plain[:4] != b"RIFF":
         raise RuntimeError("封面解密后不是图片")
     return plain
+
+
+def huangguo_image_candidates(url: str) -> list[str]:
+    """Huangguo og:image often uses an expired expose CDN; the same path on pic.hfdqcn.cn works."""
+    raw = (url or "").strip()
+    if not raw:
+        return []
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return []
+    host = parsed.netloc.lower()
+    path = parsed.path or ""
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def add(item: str) -> None:
+        item = (item or "").strip()
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+
+    if path:
+        for alt in HUANGGUO_IMAGE_HOSTS:
+            add(urllib.parse.urlunparse(("https", alt, path, "", "", "")))
+    add(raw)
+    if path:
+        add(urllib.parse.urlunparse((parsed.scheme, parsed.netloc, path, "", "", "")))
+    return out
+
+
+def fetch_huangguo_image(url: str, timeout: float = 20.0) -> bytes:
+    last_err: Optional[Exception] = None
+    for candidate in huangguo_image_candidates(url):
+        try:
+            data = http_get_bytes_via_proxy(candidate, referer="https://huangguoai.com/", timeout=timeout)
+        except Exception as err:
+            last_err = err
+            continue
+        if not data:
+            last_err = RuntimeError("空响应")
+            continue
+        try:
+            return decrypt_huangguo_image(data)
+        except Exception as err:
+            last_err = err
+            continue
+    raise RuntimeError(str(last_err) if last_err else "封面下载失败")
 
 
 def _huangguo_search_page_url(host: str, kind: str, keyword: str, page: int) -> str:
@@ -3094,6 +3271,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-skip", action="store_true", help="已存在的文件也重新下载")
     p.add_argument("--open", action="store_true", help="完成后打开保存目录（macOS）")
     p.add_argument("--serve", action="store_true", help="打开可视化界面")
+    p.add_argument("--daemon", action="store_true", help="后台常驻，不自动打开浏览器")
     p.add_argument("--port", type=int, default=50000, help="可视化界面端口（默认 50000）")
     p.add_argument(
         "--proxy",
@@ -3151,6 +3329,7 @@ def dump_json(tweet_ids: Iterable[str], quality: str) -> int:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    ensure_tool_path()
     args = build_parser().parse_args(argv)
     try:
         set_proxy(args.proxy)
@@ -3161,7 +3340,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         from app import serve
 
         out = args.output if args.output != "downloads" else str(Path(__file__).resolve().parent / "downloads")
-        return serve(port=args.port, out_dir_value=out, proxy=args.proxy)
+        return serve(port=args.port, out_dir_value=out, proxy=args.proxy, daemon=args.daemon)
 
     items = collect_inputs(args.urls, args.file, allow_stdin=not args.serve)
     if not items:
@@ -3173,6 +3352,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         eprint("      xdl.py --proxy http://127.0.0.1:7890 https://huangguoai.com/video/2833")
         eprint("      xdl.py 'http://pk.eve568.com/v?u=...&n=...&s=...' http://pk.eve568.com/v/adult-long-video/play/ID")
         eprint("界面:  xdl.py --serve")
+        eprint("后台:  界面里点「启用后台」，或 xdl.py --serve --daemon")
         return 2
 
     out_dir = Path(args.output).expanduser()

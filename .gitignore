@@ -2,6 +2,7 @@ downloads/
 .thumbs/
 .xdl-library.json
 .xdl-settings.json
+.xdl-serve.log
 *.mp4
 __pycache__/
 *.pyc

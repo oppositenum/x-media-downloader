@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import re
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ from typing import Any, Optional
 import urllib.parse
 from urllib.parse import parse_qs, unquote, urlparse
 
+import baidu_sync
 import xdl
 
 ROOT = Path(__file__).resolve().parent
@@ -29,10 +31,11 @@ LIBRARY_NAME = ".xdl-library.json"
 SETTINGS_NAME = ".xdl-settings.json"
 THUMBS = ".thumbs"
 
-lock = threading.Lock()
+lock = threading.RLock()
 jobs: dict[str, dict[str, Any]] = {}
 job_order: list[str] = []
 subscribers: list[Queue] = []
+bound_port: Optional[int] = None
 settings = {
     "out_dir": str(DEFAULT_OUT),
     "quality": "best",
@@ -43,11 +46,17 @@ settings = {
     "eve568_origin": "",
     "xh_login_id": "a10006",
     "xh_password": "Aa11221122",
+    "watch_hour": 9,
+    "watch_enabled": True,
+    "watch_last_date": "",
+    "watches": [],
 }
 worker_busy = False
+watch_busy = False
 stop_worker = threading.Event()
 BAIDU_ROOT = "/AI 漫剧"
 baidu_queue: "Queue[str]" = Queue()
+ACTIVE_JOB_STATUSES = {"queued", "resolving", "downloading", "uploading"}
 
 
 def log(msg: str) -> None:
@@ -71,6 +80,50 @@ def thumbs_dir() -> Path:
     return path
 
 
+def watch_covers_dir() -> Path:
+    path = thumbs_dir() / "watches"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def watch_cover_name(video_id: str) -> str:
+    vid = re.sub(r"[^0-9A-Za-z_-]+", "", str(video_id or "").strip()) or "unknown"
+    return f"watch-{vid}.jpg"
+
+
+def watch_cover_path(video_id: str) -> Path:
+    return watch_covers_dir() / watch_cover_name(video_id)
+
+
+def cache_watch_cover(video_id: str, url: str, force: bool = False) -> str:
+    vid = str(video_id or "").strip()
+    src = (url or "").strip()
+    if not vid or not src:
+        return ""
+    dest = watch_cover_path(vid)
+    if dest.exists() and dest.stat().st_size > 0 and not force:
+        return f"/thumb/watches/{dest.name}"
+    try:
+        image = xdl.fetch_huangguo_image(src, timeout=20)
+    except Exception:
+        return f"/thumb/watches/{dest.name}" if dest.exists() and dest.stat().st_size > 0 else ""
+    tmp = dest.with_suffix(".tmp")
+    tmp.write_bytes(image)
+    tmp.replace(dest)
+    return f"/thumb/watches/{dest.name}"
+
+
+def public_watch_item(item: dict[str, Any]) -> dict[str, Any]:
+    out = dict(item)
+    vid = str(item.get("video_id") or "")
+    cached = watch_cover_path(vid)
+    if cached.exists() and cached.stat().st_size > 0:
+        out["cover"] = f"/thumb/watches/{cached.name}"
+    else:
+        out["cover"] = ""
+    return out
+
+
 def settings_path() -> Path:
     return ROOT / SETTINGS_NAME
 
@@ -89,6 +142,11 @@ def public_settings() -> dict[str, Any]:
         "eve568_s": settings.get("eve568_s") or "",
         "eve568_origin": settings.get("eve568_origin") or "",
         "xh_login_id": settings.get("xh_login_id") or "",
+        "watch_hour": int(settings.get("watch_hour") or 9),
+        "watch_enabled": bool(settings.get("watch_enabled", True)),
+        "watch_last_date": settings.get("watch_last_date") or "",
+        "watch_busy": watch_busy,
+        "service": service_status(),
     }
 
 
@@ -103,8 +161,730 @@ def persist_settings() -> None:
         "eve568_origin": settings.get("eve568_origin") or "",
         "xh_login_id": settings.get("xh_login_id") or "",
         "xh_password": settings.get("xh_password") or "",
+        "watch_hour": int(settings.get("watch_hour") or 9),
+        "watch_enabled": bool(settings.get("watch_enabled", True)),
+        "watch_last_date": settings.get("watch_last_date") or "",
+        "watches": list(settings.get("watches") or []),
     }
     settings_path().write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _sanitize_watches(raw: Any) -> list[dict[str, Any]]:
+    items = raw if isinstance(raw, list) else []
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url or not xdl.is_huangguo_video_url(url):
+            continue
+        url = xdl.huangguo_series_url(url)
+        if url in seen:
+            continue
+        seen.add(url)
+        _host, video_id, _ep = xdl.huangguo_video_parts(url)
+        try:
+            listed = int(item.get("listed") or 0)
+        except (TypeError, ValueError):
+            listed = 0
+        try:
+            total = int(item.get("total") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        try:
+            local = int(item.get("local") or 0)
+        except (TypeError, ValueError):
+            local = 0
+        out.append(
+            {
+                "url": url,
+                "video_id": str(item.get("video_id") or video_id),
+                "title": str(item.get("title") or f"黄果短剧-{video_id}"),
+                "thumbnail": str(item.get("thumbnail") or ""),
+                "badge": str(item.get("badge") or ""),
+                "complete": bool(item.get("complete")),
+                "listed": max(0, listed),
+                "total": max(0, total),
+                "local": max(0, local),
+                "cloud": 0,
+                "baidu": True,
+                "quality": str(item.get("quality") or settings.get("quality") or "best"),
+                "enabled": bool(item.get("enabled", True)),
+                "error": str(item.get("error") or ""),
+                "last_check": 0.0,
+                "last_new": 0,
+            }
+        )
+        try:
+            out[-1]["last_check"] = float(item.get("last_check") or 0)
+        except (TypeError, ValueError):
+            out[-1]["last_check"] = 0.0
+        try:
+            out[-1]["last_new"] = int(item.get("last_new") or 0)
+        except (TypeError, ValueError):
+            out[-1]["last_new"] = 0
+        try:
+            out[-1]["cloud"] = max(0, int(item.get("cloud") or 0))
+        except (TypeError, ValueError):
+            out[-1]["cloud"] = 0
+        out[-1]["baidu"] = True
+        out[-1]["folder"] = str(item.get("folder") or "")
+        out[-1]["cloud_status"] = str(item.get("cloud_status") or "")
+    return out
+
+
+def public_watches() -> list[dict[str, Any]]:
+    with lock:
+        return [public_watch_item(item) for item in settings.get("watches") or []]
+
+
+def emit_watches() -> None:
+    publish({"type": "watches", "watches": public_watches(), "settings": public_settings()})
+
+
+def warmup_watch_covers() -> None:
+    with lock:
+        items = [dict(item) for item in settings.get("watches") or []]
+    changed = False
+    for item in items:
+        vid = str(item.get("video_id") or "")
+        url = str(item.get("thumbnail") or "")
+        if not vid or not url:
+            continue
+        dest = watch_cover_path(vid)
+        if dest.exists() and dest.stat().st_size > 0:
+            continue
+        if cache_watch_cover(vid, url):
+            changed = True
+    if changed:
+        emit_watches()
+
+
+def _find_watch(url: str) -> Optional[dict[str, Any]]:
+    url = xdl.huangguo_series_url(url) if xdl.is_huangguo_video_url(url) else (url or "").strip()
+    for item in settings.get("watches") or []:
+        if item.get("url") == url:
+            return item
+    return None
+
+
+def add_watches(
+    urls: list[str],
+    quality: str = "",
+    baidu: bool = False,
+    refresh: bool = True,
+    enable_existing: bool = True,
+) -> list[dict[str, Any]]:
+    created: list[dict[str, Any]] = []
+    with lock:
+        watches = list(settings.get("watches") or [])
+        settings["watches"] = watches
+        known = {item.get("url") for item in watches}
+        for raw in urls:
+            text = (raw or "").strip()
+            if not text or not xdl.is_huangguo_video_url(text):
+                continue
+            url = xdl.huangguo_series_url(text)
+            if url in known:
+                for item in watches:
+                    if item.get("url") == url:
+                        if enable_existing:
+                            item["enabled"] = True
+                        if quality:
+                            item["quality"] = quality
+                        item["baidu"] = bool(baidu) or bool(item.get("baidu"))
+                        created.append(dict(item))
+                continue
+            _host, video_id, _ep = xdl.huangguo_video_parts(url)
+            item = {
+                "url": url,
+                "video_id": video_id,
+                "title": f"黄果短剧-{video_id}",
+                "thumbnail": "",
+                "badge": "",
+                "complete": False,
+                "listed": 0,
+                "total": 0,
+                "local": 0,
+                "cloud": 0,
+                "baidu": bool(baidu),
+                "quality": quality or settings.get("quality") or "best",
+                "enabled": True,
+                "error": "",
+                "last_check": 0,
+                "last_new": 0,
+                "folder": "",
+                "cloud_status": "",
+            }
+            watches.append(item)
+            known.add(url)
+            created.append(dict(item))
+        persist_settings()
+    emit_watches()
+    if created and refresh:
+        refresh_urls = [item["url"] for item in created]
+        threading.Thread(target=lambda: check_watches(urls=refresh_urls), name="xdl-watch-refresh", daemon=True).start()
+    return created
+
+
+def import_watches_from_cloud(
+    tree: dict[str, set[str]],
+    index: Optional[dict[str, Any]] = None,
+) -> int:
+    """Add Huangguo series found on Netdisk. Complete series stay off the daily scan."""
+    series = baidu_sync.series_from_cloud_tree(tree)
+    done_ids = baidu_sync.complete_ids(index or {})
+    if not series:
+        return 0
+    added = 0
+    quality = str(settings.get("quality") or "best")
+    with lock:
+        watches = list(settings.get("watches") or [])
+        settings["watches"] = watches
+        by_url = {item.get("url"): item for item in watches}
+        by_id = {str(item.get("video_id") or ""): item for item in watches if item.get("video_id")}
+        for rec in series:
+            vid = str(rec.get("video_id") or "").strip()
+            if not vid:
+                continue
+            url = xdl.huangguo_series_url(f"https://huangguoai.com/video/{vid}/")
+            title = str(rec.get("title") or f"黄果短剧-{vid}")
+            cloud = int(rec.get("cloud") or 0)
+            folder = str(rec.get("folder") or "")
+            done = vid in done_ids
+            stored = by_url.get(url) or by_id.get(vid)
+            if stored:
+                stored["cloud"] = cloud
+                stored["baidu"] = True
+                if folder:
+                    stored["folder"] = folder
+                if done:
+                    stored["complete"] = True
+                    stored["enabled"] = False
+                    stored["cloud_status"] = "complete"
+                if title and (not stored.get("title") or str(stored.get("title")).startswith("黄果短剧-")):
+                    stored["title"] = title
+                continue
+            item = {
+                "url": url,
+                "video_id": vid,
+                "title": title,
+                "thumbnail": "",
+                "badge": "",
+                "complete": done,
+                "listed": 0,
+                "total": 0,
+                "local": 0,
+                "cloud": cloud,
+                "baidu": True,
+                "quality": quality,
+                "enabled": not done,
+                "error": "",
+                "last_check": 0,
+                "last_new": 0,
+                "folder": folder,
+                "cloud_status": "complete" if done else "updating",
+            }
+            watches.append(item)
+            by_url[url] = item
+            by_id[vid] = item
+            added += 1
+        persist_settings()
+    if added:
+        log(f"网盘发现 {len(series)} 部，新纳入追剧 {added} 部")
+        emit_watches()
+    return added
+
+
+def apply_complete_index(index: dict[str, Any]) -> None:
+    """Mark locally stored watches that the cloud index already lists as complete."""
+    done = baidu_sync.complete_ids(index)
+    if not done:
+        return
+    changed = False
+    with lock:
+        for item in settings.get("watches") or []:
+            vid = str(item.get("video_id") or "")
+            rec = (index.get("series") or {}).get(vid) or {}
+            if vid and vid in done:
+                if item.get("enabled") or item.get("cloud_status") != "complete":
+                    item["enabled"] = False
+                    item["complete"] = True
+                    item["cloud_status"] = "complete"
+                    if rec.get("folder"):
+                        item["folder"] = rec.get("folder")
+                    if rec.get("badge"):
+                        item["badge"] = rec.get("badge")
+                    if rec.get("cloud"):
+                        item["cloud"] = rec.get("cloud")
+                    changed = True
+        if changed:
+            persist_settings()
+    if changed:
+        emit_watches()
+
+
+def record_watch_index(
+    index: dict[str, Any],
+    item: dict[str, Any],
+    finished: bool,
+    tree: Optional[dict[str, set[str]]] = None,
+) -> None:
+    vid = str(item.get("video_id") or "").strip()
+    if not vid:
+        return
+    folder = str(item.get("folder") or "")
+    if not folder and tree:
+        for rec in baidu_sync.series_from_cloud_tree(tree):
+            if str(rec.get("video_id")) == vid and rec.get("folder"):
+                folder = str(rec["folder"])
+                break
+    rec = {
+        "video_id": vid,
+        "title": str(item.get("title") or ""),
+        "folder": folder,
+        "status": "complete" if finished else "updating",
+        "cloud": int(item.get("cloud") or 0),
+        "total": int(item.get("total") or 0),
+        "listed": int(item.get("listed") or 0),
+        "badge": str(item.get("badge") or ""),
+        "checked": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    series = index.setdefault("series", {})
+    prev = series.get(vid) or {}
+    if prev.get("folder") and not rec["folder"]:
+        rec["folder"] = prev["folder"]
+    series[vid] = rec
+    with lock:
+        stored = _find_watch(item.get("url") or "")
+        if stored:
+            stored["folder"] = rec["folder"]
+            stored["cloud_status"] = rec["status"]
+            persist_settings()
+    if finished and rec["folder"]:
+        try:
+            baidu_sync.write_done_marker(BAIDU_ROOT, rec["folder"], rec)
+        except Exception as err:  # noqa: BLE001
+            log(f"写完结标记失败 {rec.get('title') or vid}: {err}")
+
+
+def update_watch(url: str, **fields: Any) -> dict[str, Any]:
+    with lock:
+        item = _find_watch(url)
+        if not item:
+            raise ValueError("追剧列表里没有这部剧")
+        if "enabled" in fields:
+            item["enabled"] = bool(fields["enabled"])
+        if "baidu" in fields:
+            item["baidu"] = bool(fields["baidu"])
+        if fields.get("quality"):
+            item["quality"] = str(fields["quality"])
+        persist_settings()
+        snap = dict(item)
+    emit_watches()
+    return snap
+
+
+def remove_watch(url: str) -> bool:
+    with lock:
+        before = list(settings.get("watches") or [])
+        url = xdl.huangguo_series_url(url) if xdl.is_huangguo_video_url(url) else (url or "").strip()
+        settings["watches"] = [item for item in before if item.get("url") != url]
+        changed = len(settings["watches"]) != len(before)
+        if changed:
+            persist_settings()
+    if changed:
+        emit_watches()
+    return changed
+
+
+def _pending_huangguo_sources() -> set[str]:
+    pending: set[str] = set()
+    with lock:
+        for job in jobs.values():
+            if job.get("status") in ACTIVE_JOB_STATUSES and xdl.is_huangguo_video_url(job.get("source") or ""):
+                pending.add(xdl.normalize_huangguo_video_url(job.get("source") or ""))
+    return pending
+
+
+def _enqueue_missing_huangguo(
+    progress: dict[str, Any],
+    quality: str,
+    baidu: bool,
+    have: Optional[set[int]] = None,
+) -> int:
+    """Queue listed episodes that are not already kept (cloud or local) or in the job queue."""
+    video_id = progress["video_id"]
+    folder = xdl.safe_filename(progress.get("title") or f"黄果短剧-{video_id}")
+    kept = set(have) if have is not None else set(xdl.local_huangguo_episode_ids(out_dir(), video_id))
+    pending = _pending_huangguo_sources()
+    created = 0
+    for ep in progress.get("episode_ids") or []:
+        if ep in kept:
+            continue
+        ep_url = f"https://{progress['host']}/video/{video_id}/" if ep <= 1 else f"https://{progress['host']}/video/{video_id}/ep-{ep}/"
+        if xdl.normalize_huangguo_video_url(ep_url) in pending:
+            continue
+        new_job(ep_url, quality, subdir=folder, baidu=baidu)
+        pending.add(xdl.normalize_huangguo_video_url(ep_url))
+        created += 1
+    return created
+
+
+def check_one_watch(
+    item: dict[str, Any],
+    cloud_tree: Optional[dict[str, set[str]]] = None,
+    index: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    progress = xdl.huangguo_video_progress(item["url"])
+    local_ids = xdl.local_huangguo_episode_ids(out_dir(), progress["video_id"])
+    quality = item.get("quality") or settings.get("quality") or "best"
+    use_cloud = bool(item.get("baidu"))
+    cloud_ids: list[int] = []
+    cloud_err = ""
+    tree: Optional[dict[str, set[str]]] = cloud_tree
+    if use_cloud:
+        try:
+            tree = cloud_tree if cloud_tree is not None else baidu_sync.remote_tree(BAIDU_ROOT)
+            cloud_ids = baidu_sync.episode_ids_from_tree(tree, progress["video_id"])
+            if not cloud_ids:
+                folder = str(item.get("folder") or "")
+                if tree is not None and folder and folder not in tree:
+                    tree[folder] = baidu_sync.remote_folder_files(BAIDU_ROOT, folder)
+                    cloud_ids = baidu_sync.episode_ids_from_tree(tree, progress["video_id"])
+        except Exception as err:  # noqa: BLE001
+            cloud_err = str(err)
+            log(f"追剧读网盘失败 {progress.get('title') or item.get('url')}: {err}")
+    kept = set(cloud_ids) if use_cloud and not cloud_err else set(local_ids)
+    new_count = _enqueue_missing_huangguo(progress, quality, use_cloud, have=kept)
+    listed = int(progress.get("listed") or 0)
+    owned = len(cloud_ids) if use_cloud and not cloud_err else len(local_ids)
+    finished = bool(progress.get("complete")) and new_count == 0 and owned >= listed
+    with lock:
+        stored = _find_watch(item["url"])
+        if stored:
+            stored.update(
+                {
+                    "title": progress.get("title") or stored.get("title") or "",
+                    "thumbnail": progress.get("thumbnail") or stored.get("thumbnail") or "",
+                    "badge": progress.get("badge") or stored.get("badge") or "",
+                    "complete": bool(progress.get("complete")),
+                    "listed": listed,
+                    "total": int(progress.get("total") or 0),
+                    "local": len(local_ids),
+                    "cloud": len(cloud_ids),
+                    "video_id": progress.get("video_id") or stored.get("video_id"),
+                    "error": cloud_err,
+                    "last_check": time.time(),
+                    "last_new": new_count,
+                }
+            )
+            if finished:
+                stored["enabled"] = False
+                stored["cloud_status"] = "complete"
+            elif use_cloud:
+                stored["cloud_status"] = "updating"
+            persist_settings()
+            snap = dict(stored)
+        else:
+            snap = dict(item)
+            snap["last_new"] = new_count
+            snap["cloud"] = len(cloud_ids)
+    thumb_url = str(snap.get("thumbnail") or "")
+    video_id = str(snap.get("video_id") or "")
+    if thumb_url and video_id:
+        cache_watch_cover(video_id, thumb_url)
+    if index is not None:
+        record_watch_index(index, snap, finished, tree=tree)
+    emit_watches()
+    where = f"网盘 {len(cloud_ids)}" if use_cloud and not cloud_err else f"本地 {len(local_ids)}"
+    if cloud_err:
+        log(f"追剧网盘不可用，按本地跳过 {progress.get('title')}：{cloud_err}")
+    if finished:
+        log(f"追剧完结 {progress.get('title')} {progress.get('badge') or '全' + str(listed) + '集'}，{where}")
+    elif new_count:
+        log(f"追剧补下 {progress.get('title')} 新 {new_count} 集（{where}）")
+    else:
+        log(f"追剧无新集 {progress.get('title')} {where} / 线上 {listed}")
+    return snap
+
+
+def check_watches(urls: Optional[list[str]] = None, mark_daily: bool = False) -> dict[str, Any]:
+    global watch_busy
+    wanted = {xdl.huangguo_series_url(u) for u in (urls or []) if xdl.is_huangguo_video_url(u)}
+    full = not wanted
+    with lock:
+        if watch_busy:
+            return {"ok": True, "busy": True, "watches": public_watches()}
+        watch_busy = True
+    checked = 0
+    queued = 0
+    errors = 0
+    imported = 0
+    skipped = 0
+    scanned = 0
+    cloud_err = ""
+    cloud_tree: Optional[dict[str, set[str]]] = None
+    index: dict[str, Any] = baidu_sync.empty_watch_index()
+    index_dirty = False
+    try:
+        try:
+            index = baidu_sync.load_watch_index(BAIDU_ROOT)
+        except Exception as err:  # noqa: BLE001
+            log(f"读追剧汇总失败，当没有汇总: {err}")
+            index = baidu_sync.empty_watch_index()
+        apply_complete_index(index)
+        if full:
+            try:
+                dir_names = baidu_sync.remote_dir_names(BAIDU_ROOT)
+            except Exception as err:  # noqa: BLE001
+                cloud_err = str(err)
+                log(f"追剧拉取网盘目录失败: {err}")
+                if mark_daily:
+                    today = time.strftime("%Y-%m-%d")
+                    with lock:
+                        settings["watch_last_date"] = today
+                        persist_settings()
+                raise RuntimeError(cloud_err or "读不到百度网盘目录")
+            with lock:
+                extra = {
+                    str(item.get("folder") or "")
+                    for item in settings.get("watches") or []
+                    if item.get("enabled") and item.get("folder")
+                }
+            scan_names = baidu_sync.folders_to_scan(dir_names, index, extra)
+            skipped = max(0, len(dir_names) - len(scan_names))
+            cloud_tree = {}
+            for folder in scan_names:
+                if stop_worker.is_set():
+                    break
+                try:
+                    cloud_tree[folder] = baidu_sync.remote_folder_files(BAIDU_ROOT, folder)
+                    scanned += 1
+                except Exception as err:  # noqa: BLE001
+                    errors += 1
+                    log(f"追剧列目录失败 {folder}: {err}")
+            imported = import_watches_from_cloud(cloud_tree, index=index)
+            log(f"追剧扫网盘 {scanned} 部，跳过已完结 {skipped} 部")
+        else:
+            try:
+                cloud_tree = baidu_sync.remote_tree(BAIDU_ROOT)
+            except Exception as err:  # noqa: BLE001
+                log(f"追剧拉取网盘目录失败: {err}")
+                cloud_tree = None
+        done_ids = baidu_sync.complete_ids(index)
+        with lock:
+            items = [dict(item) for item in settings.get("watches") or []]
+            if wanted:
+                items = [item for item in items if item.get("url") in wanted]
+            else:
+                items = [item for item in items if item.get("enabled")]
+        for item in items:
+            if stop_worker.is_set():
+                break
+            try:
+                snap = check_one_watch(item, cloud_tree=cloud_tree, index=index)
+                checked += 1
+                queued += int(snap.get("last_new") or 0)
+                index_dirty = True
+            except Exception as err:  # noqa: BLE001
+                errors += 1
+                log(f"追剧检测失败 {item.get('title') or item.get('url')}: {err}")
+                with lock:
+                    stored = _find_watch(item.get("url") or "")
+                    if stored:
+                        stored["error"] = str(err)
+                        stored["last_check"] = time.time()
+                        persist_settings()
+                emit_watches()
+        if index_dirty or imported:
+            try:
+                baidu_sync.save_watch_index(BAIDU_ROOT, index)
+            except Exception as err:  # noqa: BLE001
+                log(f"写追剧汇总失败: {err}")
+        if mark_daily:
+            today = time.strftime("%Y-%m-%d")
+            with lock:
+                settings["watch_last_date"] = today
+                persist_settings()
+        complete_n = len(baidu_sync.complete_ids(index))
+        updating_n = max(0, len(index.get("series") or {}) - complete_n)
+        return {
+            "ok": True,
+            "busy": False,
+            "checked": checked,
+            "queued": queued,
+            "errors": errors,
+            "imported": imported,
+            "skipped": skipped,
+            "scanned": scanned,
+            "complete": complete_n,
+            "updating": updating_n,
+            "cloud": len(baidu_sync.series_from_cloud_tree(cloud_tree)) if cloud_tree is not None else 0,
+            "watches": public_watches(),
+            "settings": public_settings(),
+        }
+    finally:
+        watch_busy = False
+        emit_watches()
+
+
+def watch_loop() -> None:
+    time.sleep(8)
+    while not stop_worker.is_set():
+        hour = int(settings.get("watch_hour") or 9)
+        today = time.strftime("%Y-%m-%d")
+        now = time.localtime()
+        due = (
+            bool(settings.get("watch_enabled", True))
+            and now.tm_hour >= hour
+            and settings.get("watch_last_date") != today
+        )
+        if due:
+            log(f"追剧定时检测 {today} {hour:02d}:00")
+            try:
+                check_watches(mark_daily=True)
+            except Exception as err:  # noqa: BLE001
+                log(f"追剧定时失败: {err}")
+        stop_worker.wait(60)
+
+
+LAUNCH_LABEL = "com.oppositenum.xdl"
+LAUNCH_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_LABEL}.plist"
+SERVICE_LOG = ROOT / ".xdl-serve.log"
+
+
+def launchctl_bin() -> str:
+    for cand in ("/bin/launchctl", "/usr/bin/launchctl"):
+        if Path(cand).exists():
+            return cand
+    found = shutil.which("launchctl")
+    return found or "launchctl"
+
+
+def service_status() -> dict[str, Any]:
+    installed = LAUNCH_PLIST.exists()
+    running = False
+    if sys.platform == "darwin" and installed:
+        proc = subprocess.run(
+            [launchctl_bin(), "list", LAUNCH_LABEL],
+            capture_output=True,
+            text=True,
+        )
+        running = proc.returncode == 0
+    return {
+        "installed": installed,
+        "running": running,
+        "label": LAUNCH_LABEL,
+        "plist": str(LAUNCH_PLIST),
+        "log": str(SERVICE_LOG),
+    }
+
+
+def _xml(text: str) -> str:
+    return (
+        str(text)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def launch_path() -> str:
+    xdl.ensure_tool_path()
+    extras = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ]
+    seen: list[str] = []
+    for part in extras + [p for p in (os.environ.get("PATH") or "").split(":") if p]:
+        if part and part not in seen:
+            seen.append(part)
+    return ":".join(seen)
+
+
+def write_launch_plist(port: int) -> None:
+    python = sys.executable
+    script = str((ROOT / "xdl.py").resolve())
+    log_path = str(SERVICE_LOG)
+    path_value = launch_path()
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{LAUNCH_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{_xml(python)}</string>
+    <string>{_xml(script)}</string>
+    <string>--serve</string>
+    <string>--daemon</string>
+    <string>--port</string>
+    <string>{int(port)}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>{_xml(str(ROOT))}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{_xml(path_value)}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{_xml(log_path)}</string>
+  <key>StandardErrorPath</key>
+  <string>{_xml(log_path)}</string>
+</dict>
+</plist>
+"""
+    LAUNCH_PLIST.parent.mkdir(parents=True, exist_ok=True)
+    LAUNCH_PLIST.write_text(plist, encoding="utf-8")
+
+
+def load_background_service() -> dict[str, Any]:
+    if not LAUNCH_PLIST.exists():
+        return service_status()
+    subprocess.run([launchctl_bin(), "unload", str(LAUNCH_PLIST)], capture_output=True, text=True)
+    proc = subprocess.run([launchctl_bin(), "load", str(LAUNCH_PLIST)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise RuntimeError(detail or "launchctl load 失败")
+    return service_status()
+
+
+def install_background_service(port: int) -> dict[str, Any]:
+    if sys.platform != "darwin":
+        raise RuntimeError("后台常驻目前只支持 macOS LaunchAgent")
+    write_launch_plist(port)
+    occupying = bound_port is not None and int(port) == int(bound_port)
+    if occupying:
+        log(f"已登记后台服务 {LAUNCH_LABEL}，关掉当前窗口后由系统接管")
+        status = service_status()
+        status["deferred"] = True
+        return status
+    status = load_background_service()
+    log(f"已安装后台服务 {LAUNCH_LABEL}，关浏览器也会继续追剧")
+    return status
+
+
+def uninstall_background_service() -> dict[str, Any]:
+    if LAUNCH_PLIST.exists():
+        subprocess.run([launchctl_bin(), "unload", str(LAUNCH_PLIST)], capture_output=True, text=True)
+        LAUNCH_PLIST.unlink(missing_ok=True)
+        log("已卸载后台服务")
+    return service_status()
 
 
 def _persist_eve568_creds(creds: dict) -> None:
@@ -136,6 +916,15 @@ def load_persisted_settings(cli_out: Optional[str] = None, cli_proxy: Optional[s
             saved = {}
     if saved.get("quality"):
         settings["quality"] = str(saved["quality"])
+    try:
+        hour = int(saved.get("watch_hour") if saved.get("watch_hour") is not None else 9)
+        settings["watch_hour"] = min(23, max(0, hour))
+    except (TypeError, ValueError):
+        settings["watch_hour"] = 9
+    if "watch_enabled" in saved:
+        settings["watch_enabled"] = bool(saved.get("watch_enabled"))
+    settings["watch_last_date"] = str(saved.get("watch_last_date") or "")
+    settings["watches"] = _sanitize_watches(saved.get("watches"))
     for key in ("eve568_u", "eve568_n", "eve568_s", "eve568_origin", "xh_login_id", "xh_password"):
         if saved.get(key):
             settings[key] = str(saved[key])
@@ -272,6 +1061,7 @@ def snapshot() -> dict[str, Any]:
         "settings": public_settings(),
         "jobs": job_list,
         "library": scan_library(),
+        "watches": public_watches(),
     }
 
 
@@ -398,7 +1188,7 @@ def job_cancelled(job_id: str) -> bool:
 
 
 def probe_media(video_path: Path) -> dict[str, Any]:
-    ffprobe = shutil.which("ffprobe")
+    ffprobe = xdl.find_tool("ffprobe")
     if not ffprobe or not video_path.exists():
         return {}
     proc = subprocess.run(
@@ -440,7 +1230,7 @@ def extract_thumb(video_path: Path) -> str:
     dest = thumbs_dir() / f"{video_path.stem}.jpg"
     if dest.exists() and dest.stat().st_size > 0:
         return f"/thumb/{video_path.stem}.jpg"
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = xdl.find_tool("ffmpeg")
     if not ffmpeg or not video_path.exists():
         return ""
     tmp = dest.with_suffix(".tmp.jpg")
@@ -683,13 +1473,7 @@ def run_one(job: dict[str, Any]) -> None:
 
 
 def baidu_cli() -> Optional[str]:
-    found = shutil.which("BaiduPCS-Go")
-    if found:
-        return found
-    for cand in ("/opt/homebrew/bin/BaiduPCS-Go", "/usr/local/bin/BaiduPCS-Go"):
-        if Path(cand).exists():
-            return cand
-    return None
+    return xdl.find_tool("BaiduPCS-Go")
 
 
 def baidu_status() -> dict[str, Any]:
@@ -753,7 +1537,37 @@ def upload_to_baidu(job_id: str) -> None:
     except Exception as err:  # noqa: BLE001
         update_job(job_id, status="error", stage="上传网盘失败", error=str(err))
         return
-    update_job(job_id, status="done", stage="已上传网盘")
+    deleted = delete_local_after_baidu(path, rel)
+    update_job(
+        job_id,
+        status="done",
+        stage="已上传并删除本地" if deleted else "已上传网盘",
+        filename=rel,
+    )
+    if deleted:
+        publish({"type": "library"})
+
+
+def delete_local_after_baidu(path: Path, rel: str) -> bool:
+    """Remove the local episode after a verified Netdisk upload."""
+    try:
+        if path.exists():
+            path.unlink()
+        thumb = thumbs_dir() / f"{path.stem}.jpg"
+        if thumb.exists():
+            thumb.unlink()
+        if rel:
+            remove_library(rel)
+        parent = path.parent
+        if parent != out_dir().resolve() and parent.exists() and parent.is_dir():
+            leftover = [p for p in parent.iterdir() if p.name not in {".DS_Store"}]
+            if not leftover:
+                parent.rmdir()
+        log(f"已删本地 {rel or path.name}")
+        return True
+    except OSError as err:
+        log(f"上传后删本地失败 {rel or path}: {err}")
+        return False
 
 
 def baidu_worker_loop() -> None:
@@ -792,7 +1606,13 @@ def worker_loop() -> None:
             baidu_queue.put(finished["id"])
 
 
-def enqueue(text: str, quality: str, baidu: bool = False) -> list[dict[str, Any]]:
+def enqueue(
+    text: str,
+    quality: str,
+    baidu: bool = False,
+    watch: bool = False,
+    watch_urls: Optional[list[str]] = None,
+) -> list[dict[str, Any]]:
     items = xdl.extract_all_inputs(text)
     expanded: list[str] = []
     seen: set[str] = set()
@@ -814,6 +1634,24 @@ def enqueue(text: str, quality: str, baidu: bool = False) -> list[dict[str, Any]
         new_job(url, quality, subdir=subdir, baidu=baidu and xdl.is_huangguo_video_url(url))
         for url, subdir in expanded
     ]
+    series: list[str] = []
+    seen_series: set[str] = set()
+
+    def _add_series(raw: str) -> None:
+        if not raw or not xdl.is_huangguo_video_url(raw):
+            return
+        series_url = xdl.huangguo_series_url(raw)
+        if series_url not in seen_series:
+            seen_series.add(series_url)
+            series.append(series_url)
+
+    if watch:
+        for item in items:
+            _add_series(item)
+    for raw in watch_urls or []:
+        _add_series(str(raw).strip())
+    if series:
+        add_watches(series, quality=quality, baidu=True if watch or watch_urls else baidu)
     return created
 
 
@@ -940,8 +1778,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             return self._send(400, b"bad cover", "text/plain")
         try:
-            data = xdl.http_get_bytes_fallback(url, referer="https://huangguoai.com/", timeout=20)
-            image = xdl.decrypt_huangguo_image(data)
+            image = xdl.fetch_huangguo_image(url, timeout=20)
         except Exception:
             return self._send(404, b"cover failed", "text/plain")
         kind = "image/jpeg"
@@ -1020,7 +1857,16 @@ class Handler(BaseHTTPRequestHandler):
                 found = xdl.remember_eve568_creds_from_text(text)
                 if found.get("u"):
                     _persist_eve568_creds(found)
-                created = enqueue(text, quality, baidu=bool(data.get("baidu")))
+                watch_urls = data.get("watch_urls") if isinstance(data.get("watch_urls"), list) else []
+                watch_flag = bool(data.get("watch"))
+                watch_list = [str(u).strip() for u in watch_urls if str(u).strip()]
+                created = enqueue(
+                    text,
+                    quality,
+                    baidu=bool(data.get("baidu")) or watch_flag or bool(watch_list),
+                    watch=watch_flag,
+                    watch_urls=watch_list,
+                )
                 status, body, ctype = json_bytes({"ok": True, "jobs": created})
                 return self._send(status, body, ctype)
             if path == "/api/cancel":
@@ -1047,6 +1893,13 @@ class Handler(BaseHTTPRequestHandler):
                     out_dir()
                 if data.get("quality"):
                     settings["quality"] = str(data["quality"])
+                if "watch_hour" in data:
+                    try:
+                        settings["watch_hour"] = min(23, max(0, int(data.get("watch_hour"))))
+                    except (TypeError, ValueError) as err:
+                        raise ValueError("追剧检测小时须为 0–23") from err
+                if "watch_enabled" in data:
+                    settings["watch_enabled"] = bool(data.get("watch_enabled"))
                 if "proxy" in data:
                     apply_proxy(str(data.get("proxy") or "system"))
                 for key in ("eve568_u", "eve568_n", "eve568_s", "eve568_origin", "xh_login_id", "xh_password"):
@@ -1113,6 +1966,56 @@ class Handler(BaseHTTPRequestHandler):
                 created = retry_failed_jobs(ids)
                 status, body, ctype = json_bytes({"ok": True, "jobs": created, "count": len(created)})
                 return self._send(status, body, ctype)
+            if path == "/api/watch":
+                action = str(data.get("action") or "").strip()
+                urls = data.get("urls") if isinstance(data.get("urls"), list) else []
+                if data.get("url") and not urls:
+                    urls = [data.get("url")]
+                urls = [str(u).strip() for u in urls if str(u).strip()]
+                if action == "add":
+                    created = add_watches(
+                        urls,
+                        quality=str(data.get("quality") or settings.get("quality") or "best"),
+                        baidu=True if "baidu" not in data else bool(data.get("baidu")),
+                    )
+                    status, body, ctype = json_bytes({"ok": True, "watches": public_watches(), "added": created})
+                    return self._send(status, body, ctype)
+                if action == "remove":
+                    if not urls:
+                        raise ValueError("请指定要取消追剧的链接")
+                    for url in urls:
+                        remove_watch(url)
+                    status, body, ctype = json_bytes({"ok": True, "watches": public_watches()})
+                    return self._send(status, body, ctype)
+                if action == "update":
+                    if not urls:
+                        raise ValueError("请指定要更新的追剧")
+                    fields: dict[str, Any] = {}
+                    if "enabled" in data:
+                        fields["enabled"] = data.get("enabled")
+                    if "baidu" in data:
+                        fields["baidu"] = data.get("baidu")
+                    if data.get("quality"):
+                        fields["quality"] = data.get("quality")
+                    snap = update_watch(urls[0], **fields)
+                    status, body, ctype = json_bytes({"ok": True, "watch": snap, "watches": public_watches()})
+                    return self._send(status, body, ctype)
+                if action == "check":
+                    result = check_watches(urls=urls or None)
+                    status, body, ctype = json_bytes(result)
+                    return self._send(status, body, ctype)
+                if action == "install-service":
+                    port = int(data.get("port") or bound_port or 50000)
+                    result = install_background_service(port)
+                    snap = public_settings()
+                    snap["service"] = result
+                    status, body, ctype = json_bytes({"ok": True, "service": result, "settings": snap})
+                    return self._send(status, body, ctype)
+                if action == "uninstall-service":
+                    result = uninstall_background_service()
+                    status, body, ctype = json_bytes({"ok": True, "service": result, "settings": public_settings()})
+                    return self._send(status, body, ctype)
+                raise ValueError("未知追剧操作")
             if path == "/api/clear-done":
                 with lock:
                     keep_ids = [
@@ -1179,12 +2082,22 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, path.read_bytes(), ctype, extra)
 
     def _send_thumb(self, name: str) -> None:
-        name = Path(unquote(name)).name
-        path = thumbs_dir() / name
-        if not path.exists():
+        rel = unquote(name).replace("\\", "/").lstrip("/")
+        parts = Path(rel).parts
+        if parts[:1] == ("watches",) and len(parts) == 2:
+            path = watch_covers_dir() / Path(parts[1]).name
+        else:
+            path = thumbs_dir() / Path(rel).name
+        if not path.exists() or not path.is_file():
             self._send(404, b"", "image/jpeg")
             return
-        self._send(200, path.read_bytes(), "image/jpeg")
+        kind = "image/jpeg"
+        raw = path.read_bytes()
+        if raw[:8] == b"\x89PNG\r\n\x1a\n":
+            kind = "image/png"
+        elif raw[:4] == b"RIFF":
+            kind = "image/webp"
+        self._send(200, raw, kind, {"Cache-Control": "public, max-age=86400"})
 
     def _send_video(self, name: str) -> None:
         rel = unquote(name).replace("\\", "/").lstrip("/")
@@ -1243,7 +2156,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
 
-def serve(port: int = 8787, out_dir_value: str = "downloads", proxy: Optional[str] = None) -> int:
+def serve(
+    port: int = 50000,
+    out_dir_value: str = "downloads",
+    proxy: Optional[str] = None,
+    daemon: bool = False,
+    open_browser: Optional[bool] = None,
+) -> int:
+    global bound_port
+    xdl.ensure_tool_path()
     cli_out = None if out_dir_value in {"downloads", str(DEFAULT_OUT)} else str(Path(out_dir_value).expanduser())
     load_persisted_settings(cli_out=cli_out, cli_proxy=proxy)
     out_dir()
@@ -1252,11 +2173,14 @@ def serve(port: int = 8787, out_dir_value: str = "downloads", proxy: Optional[st
     worker = threading.Thread(target=worker_loop, name="xdl-worker", daemon=True)
     worker.start()
     threading.Thread(target=baidu_worker_loop, name="xdl-baidu", daemon=True).start()
+    threading.Thread(target=watch_loop, name="xdl-watch", daemon=True).start()
+    threading.Thread(target=warmup_watch_covers, name="xdl-watch-covers", daemon=True).start()
 
     httpd = None
     bound = port
     last_err: Optional[Exception] = None
-    for candidate in range(port, port + 20):
+    candidates = [port] if daemon else list(range(port, port + 20))
+    for candidate in candidates:
         try:
             httpd = Server(("127.0.0.1", candidate), Handler)
             bound = candidate
@@ -1266,12 +2190,17 @@ def serve(port: int = 8787, out_dir_value: str = "downloads", proxy: Optional[st
             httpd = None
     if httpd is None:
         raise RuntimeError(f"无法绑定端口 {port}: {last_err}")
+    bound_port = bound
 
     url = f"http://127.0.0.1:{bound}"
     log(f"视频下载器    {url}")
     log(f"保存目录      {out_dir()}")
     log(f"代理          {xdl.proxy_status()['label']}")
-    threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+    if daemon:
+        log("后台常驻：关浏览器也会继续追剧、下载、上传")
+    should_open = open_browser if open_browser is not None else (not daemon)
+    if should_open:
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -1279,6 +2208,14 @@ def serve(port: int = 8787, out_dir_value: str = "downloads", proxy: Optional[st
     finally:
         stop_worker.set()
         httpd.server_close()
+        bound_port = None
+        if sys.platform == "darwin" and LAUNCH_PLIST.exists():
+            try:
+                if not service_status().get("running"):
+                    load_background_service()
+                    log("当前窗口已关，后台服务已接管")
+            except Exception as err:  # noqa: BLE001
+                log(f"后台服务接管失败: {err}")
     return 0
 
 
