@@ -2217,30 +2217,47 @@ def huangguo_badge_info(text: str) -> dict[str, Any]:
     return {"badge": raw, "complete": False, "total": 0}
 
 
-def _huangguo_badge_text_from_html(html: str) -> str:
-    text = html_lib.unescape(html or "")
-    compact = re.sub(r"\s+", "", text)
-    m = HUANGGUO_FULL_EP_RE.search(compact)
-    if m:
-        return m.group(0)
-    m = HUANGGUO_UPDATE_EP_RE.search(compact)
-    if m:
-        return m.group(0)
-    for pat in (
-        r'class="[^"]*hg-[^"]*episode[^"]*"[^>]*>([^<]+)',
-        r'class="[^"]*episode[^"]*"[^>]*>([^<]+)',
-        r'class="[^"]*ep-status[^"]*"[^>]*>([^<]+)',
-    ):
-        hit = re.search(pat, html, re.I)
-        if hit:
-            value = html_lib.unescape(hit.group(1)).strip()
-            if value:
-                return value
-    return ""
+def _huangguo_series_status(html: str, video_id: str) -> dict[str, Any]:
+    """Status of this series only. Recommend cards also say 全N集 and must be ignored."""
+    page = html or ""
+    finished = re.search(r'data-ep-finished="(\d+)"', page)
+    playable = re.search(r'data-ep-playable-count="(\d+)"', page)
+    declared = re.search(r'data-ep-total-count="(\d+)"', page)
+    status_line = re.search(r"<b>\s*更新状态\s*</b>\s*<span>\s*([^<]+?)\s*</span>", page)
+    status_text = html_lib.unescape(status_line.group(1)).strip() if status_line else ""
+    info = huangguo_badge_info(status_text) if status_text else {"badge": "", "complete": False, "total": 0}
+    if finished:
+        info = dict(info)
+        info["complete"] = finished.group(1) == "1"
+    count = 0
+    if playable:
+        count = int(playable.group(1))
+    elif declared:
+        count = int(declared.group(1))
+    if count and not int(info.get("total") or 0):
+        info["total"] = count
+        if not info.get("badge"):
+            info["badge"] = f"全{count}集" if info.get("complete") else f"更新至{count}集"
+    if info.get("badge") or finished or count:
+        return info
+    # Older pages: badge sits on the series card, keyed by this video id.
+    vid = re.escape(str(video_id or ""))
+    card = re.search(
+        rf'data-(?:track-)?drama-id="{vid}"[\s\S]{{0,800}}?hg-drama-card__episode">([^<]+)',
+        page,
+    )
+    if not card:
+        card = re.search(
+            rf'hg-drama-card__episode">([^<]+)[\s\S]{{0,800}}?data-(?:track-)?drama-id="{vid}"',
+            page,
+        )
+    if card:
+        return huangguo_badge_info(card.group(1))
+    return {"badge": "", "complete": False, "total": 0}
 
 
 def huangguo_video_progress(page_url: str) -> dict[str, Any]:
-    """Series page: listed episodes plus 全xx集 / 更新至n集 badge."""
+    """Series page: listed episodes plus this drama's own 全xx集 / 更新至n集 status."""
     host, video_id, _ep = huangguo_video_parts(page_url)
     page = f"https://{host}/video/{video_id}/"
     html = fetch_html_bytes(page, referer=page).decode("utf-8", "replace")
@@ -2250,10 +2267,11 @@ def huangguo_video_progress(page_url: str) -> dict[str, Any]:
     )
     title = re.sub(r"[-_|].*$", "", raw_title).strip() or f"黄果短剧-{video_id}"
     thumb = _text_from_html(html, r'property="og:image"[^>]*content="([^"]+)"')
-    info = huangguo_badge_info(_huangguo_badge_text_from_html(html))
+    info = _huangguo_series_status(html, str(video_id))
     listed = len(ids)
     total = int(info.get("total") or 0)
-    complete = bool(info.get("complete")) and (not total or listed >= total)
+    # A finished flag with fewer episodes than the player lists is a stale badge.
+    complete = bool(info.get("complete")) and listed > 0 and (not total or listed >= total)
     return {
         "host": host,
         "video_id": str(video_id),
@@ -2264,7 +2282,7 @@ def huangguo_video_progress(page_url: str) -> dict[str, Any]:
         "listed": listed,
         "badge": info.get("badge") or "",
         "complete": complete,
-        "total": total,
+        "total": total or listed,
     }
 
 

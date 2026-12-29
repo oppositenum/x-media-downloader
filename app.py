@@ -462,11 +462,19 @@ def record_watch_index(
             stored["folder"] = rec["folder"]
             stored["cloud_status"] = rec["status"]
             persist_settings()
-    if finished and rec["folder"]:
+    if not rec["folder"]:
+        return
+    marker = f"{BAIDU_ROOT.rstrip('/')}/{rec['folder']}/{baidu_sync.DONE_MARK}"
+    if finished:
         try:
             baidu_sync.write_done_marker(BAIDU_ROOT, rec["folder"], rec)
         except Exception as err:  # noqa: BLE001
             log(f"写完结标记失败 {rec.get('title') or vid}: {err}")
+    else:
+        try:
+            baidu_sync.remove_remote(marker)
+        except Exception as err:  # noqa: BLE001
+            log(f"去掉完结标记失败 {rec.get('title') or vid}: {err}")
 
 
 def update_watch(url: str, **fields: Any) -> dict[str, Any]:
@@ -583,8 +591,9 @@ def check_one_watch(
             if finished:
                 stored["enabled"] = False
                 stored["cloud_status"] = "complete"
-            elif use_cloud:
-                stored["cloud_status"] = "updating"
+            else:
+                stored["enabled"] = True
+                stored["cloud_status"] = "updating" if use_cloud else ""
             persist_settings()
             snap = dict(stored)
         else:
@@ -610,7 +619,11 @@ def check_one_watch(
     return snap
 
 
-def check_watches(urls: Optional[list[str]] = None, mark_daily: bool = False) -> dict[str, Any]:
+def check_watches(
+    urls: Optional[list[str]] = None,
+    mark_daily: bool = False,
+    recheck_complete: bool = False,
+) -> dict[str, Any]:
     global watch_busy
     wanted = {xdl.huangguo_series_url(u) for u in (urls or []) if xdl.is_huangguo_video_url(u)}
     full = not wanted
@@ -653,7 +666,11 @@ def check_watches(urls: Optional[list[str]] = None, mark_daily: bool = False) ->
                     for item in settings.get("watches") or []
                     if item.get("enabled") and item.get("folder")
                 }
-            scan_names = baidu_sync.folders_to_scan(dir_names, index, extra)
+            scan_names = (
+                [name for name in dir_names if name]
+                if recheck_complete
+                else baidu_sync.folders_to_scan(dir_names, index, extra)
+            )
             skipped = max(0, len(dir_names) - len(scan_names))
             cloud_tree = {}
             for folder in scan_names:
@@ -673,12 +690,11 @@ def check_watches(urls: Optional[list[str]] = None, mark_daily: bool = False) ->
             except Exception as err:  # noqa: BLE001
                 log(f"追剧拉取网盘目录失败: {err}")
                 cloud_tree = None
-        done_ids = baidu_sync.complete_ids(index)
         with lock:
             items = [dict(item) for item in settings.get("watches") or []]
             if wanted:
                 items = [item for item in items if item.get("url") in wanted]
-            else:
+            elif not recheck_complete:
                 items = [item for item in items if item.get("enabled")]
         for item in items:
             if stop_worker.is_set():
@@ -2005,7 +2021,10 @@ class Handler(BaseHTTPRequestHandler):
                     status, body, ctype = json_bytes({"ok": True, "watch": snap, "watches": public_watches()})
                     return self._send(status, body, ctype)
                 if action == "check":
-                    result = check_watches(urls=urls or None)
+                    result = check_watches(
+                        urls=urls or None,
+                        recheck_complete=bool(data.get("recheck")),
+                    )
                     status, body, ctype = json_bytes(result)
                     return self._send(status, body, ctype)
                 if action == "install-service":
