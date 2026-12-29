@@ -566,16 +566,22 @@ $("download").addEventListener("click", async () => {
     await runHgSearch(picked.query, 1, picked.source);
     return;
   }
+  const watch = watchOnDownload();
+  const choice = await askBaiduUpload({ count: 1, kind: pasteDownloadKind(text) });
+  if (choice === "cancel") return;
+  const baidu = choice === "upload";
   $("download").disabled = true;
   try {
-    const watch = watchOnDownload();
     await api("/api/download", {
       text,
       quality: $("quality").value,
       watch,
-      baidu: watch,
+      baidu: baidu || (watch && pasteDownloadKind(text) === "huangguo"),
     });
     $("urls").value = "";
+    let note = "已加入下载队列";
+    if (baidu || watch) note += "，下完上传网盘";
+    setHint(`${note}。`, true);
     showPage("jobs");
   } catch (err) {
     setHint(err.message);
@@ -616,9 +622,33 @@ $("hgNext").addEventListener("click", () => {
   if (state.hg.page < state.hg.pages) runHgSearch(state.hg.query, state.hg.page + 1, state.hg.source);
 });
 
-function askBaiduUpload(count) {
+function pasteDownloadKind(text) {
+  const raw = text || "";
+  if (/huangguoai\.com\/video\//i.test(raw)) return "huangguo";
+  if (/eve568\.com\//i.test(raw)) return "eve568";
+  return "other";
+}
+
+function askBaiduUpload(opts) {
+  const options = typeof opts === "number" ? { count: opts, kind: "huangguo" } : opts || {};
+  const count = Number(options.count) || 1;
+  const kind = options.kind || "other";
   const dialog = $("baiduDialog");
-  $("baiduDialogCount").textContent = `已选 ${count} 部，每部下载全集。`;
+  const countEl = $("baiduDialogCount");
+  const detailEl = $("baiduDialogDetail");
+  if (kind === "huangguo") {
+    countEl.textContent = `已选 ${count} 部，每部下载全集。`;
+    if (detailEl) {
+      detailEl.textContent =
+        "每集下载完成后自动上传到 /AI 漫剧/剧名/，网盘里已有且大小一致的会跳过。追剧任务传完会删掉本机这一集。";
+    }
+  } else {
+    countEl.textContent = count > 1 ? `即将下载 ${count} 条。` : "即将开始下载。";
+    if (detailEl) {
+      detailEl.textContent =
+        "下载完成后可上传到百度网盘（推文按作者分目录）。网盘里已有且大小一致的会跳过。本机文件会留在片库。";
+    }
+  }
   const account = $("baiduDialogAccount");
   const uploadBtn = $("baiduDialogUpload");
   account.textContent = "正在检查网盘账号…";
@@ -659,12 +689,12 @@ function askBaiduUpload(count) {
 $("hgDownload").addEventListener("click", async () => {
   const urls = [...state.hg.picked];
   if (!urls.length) return;
-  let baidu = false;
-  if (state.hg.source === "huangguo") {
-    const choice = await askBaiduUpload(urls.length);
-    if (choice === "cancel") return;
-    baidu = choice === "upload";
-  }
+  const choice = await askBaiduUpload({
+    count: urls.length,
+    kind: state.hg.source === "huangguo" ? "huangguo" : state.hg.source || "other",
+  });
+  if (choice === "cancel") return;
+  const baidu = choice === "upload";
   const watchAll = watchOnDownload() && state.hg.source === "huangguo";
   $("hgDownload").disabled = true;
   setHint("");
@@ -676,7 +706,7 @@ $("hgDownload").addEventListener("click", async () => {
       watch: watchAll,
     });
     let note = state.hg.source === "huangguo" ? "每部下载全集" : "按所选条目下载";
-    if (baidu) note += "，下载完上传网盘并删本地";
+    if (baidu) note += state.hg.source === "huangguo" ? "，下载完上传网盘并删本地" : "，下载完上传网盘";
     if (watchAll) note += `，${urls.length} 部加入每日追剧（对照网盘补缺）`;
     setHint(`已加入 ${urls.length} 部，${note}。`, true);
     state.hg.picked = new Set();

@@ -1509,9 +1509,12 @@ def upload_to_baidu(job_id: str) -> None:
     if not cli:
         update_job(job_id, status="error", stage="上传网盘失败", error="未安装 BaiduPCS-Go")
         return
-    # Same folder name as the local drama folder, e.g. /AI 漫剧/恋与深空/
+    # Drama folders keep their local name; tweets fall back to the author.
     folder = path.parent.name if path.parent != out_dir().resolve() else (job.get("subdir") or "")
-    dest_dir = f"{BAIDU_ROOT}/{folder}" if folder else BAIDU_ROOT
+    if not folder:
+        folder = str(job.get("author") or "").strip() or "X"
+    folder = xdl.safe_filename(folder)
+    dest_dir = f"{BAIDU_ROOT}/{folder}"
     remote_path = f"{dest_dir}/{path.name}"
     size = path.stat().st_size
     update_job(job_id, status="uploading", stage="上传网盘中", baidu_dest=dest_dir, error="")
@@ -1537,7 +1540,8 @@ def upload_to_baidu(job_id: str) -> None:
     except Exception as err:  # noqa: BLE001
         update_job(job_id, status="error", stage="上传网盘失败", error=str(err))
         return
-    deleted = delete_local_after_baidu(path, rel)
+    keep_local = not xdl.is_huangguo_video_url(str(job.get("source") or ""))
+    deleted = False if keep_local else delete_local_after_baidu(path, rel)
     update_job(
         job_id,
         status="done",
@@ -1631,7 +1635,7 @@ def enqueue(
     if not expanded:
         raise ValueError("没有识别到推文链接、ID、archives、黄果短剧、eve568 链接或搜索关键词")
     created = [
-        new_job(url, quality, subdir=subdir, baidu=baidu and xdl.is_huangguo_video_url(url))
+        new_job(url, quality, subdir=subdir, baidu=bool(baidu))
         for url, subdir in expanded
     ]
     series: list[str] = []

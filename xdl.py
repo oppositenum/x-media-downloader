@@ -20,6 +20,7 @@ COS-signed MP4 that expires in about 15 minutes.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html as html_lib
 import json
 import os
@@ -150,12 +151,17 @@ HAIJIAO_MIRRORS = (
 HAIJIAO_GITLAB_README = (
     "https://gitlab.com/api/v4/projects/84517394/repository/files/README.md/raw?ref=main"
 )
-BROWSER_IMPERSONATES = ("chrome124", "chrome131", "chrome120", "safari17_0")
+BROWSER_IMPERSONATES = ("chrome131", "chrome124", "chrome120", "safari17_0")
 LOCAL_HTTP_PROXIES = ("http://127.0.0.1:7890",)
 
 API_ENDPOINTS = (
+    "https://api.fxtwitter.com/2/status/{id}",
     "https://api.fxtwitter.com/status/{id}",
     "https://api.vxtwitter.com/Twitter/status/{id}",
+)
+FX_DIRECT_ENDPOINTS = (
+    "https://d.fxtwitter.com/i/status/{id}",
+    "https://d.fxtwitter.com/status/{id}",
 )
 
 ProgressCb = Callable[[int, int, float], None]
@@ -177,6 +183,8 @@ _eve568_account: dict[str, str] = {
 }
 _eve568_refresh_lock = threading.Lock()
 _eve568_cred_listener: Optional[Callable[[dict], None]] = None
+_haijiao_cookie_lock = threading.Lock()
+_haijiao_hjv: dict[str, str] = {}
 
 
 class Cancelled(Exception):
@@ -671,6 +679,17 @@ def collect_inputs(values: list[str], file_path: Optional[str], allow_stdin: boo
     return items
 
 
+def _decode_json_object(body: bytes) -> Optional[dict]:
+    text = (body or b"").decode("utf-8", "replace").strip()
+    if not text or text[0] not in "{[":
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def http_get_json(url: str, timeout: float = 20.0) -> dict:
     req = urllib.request.Request(
         url,
@@ -684,8 +703,28 @@ def http_get_json(url: str, timeout: float = 20.0) -> dict:
         try:
             with urlopen(req, timeout=timeout) as resp:
                 body = resp.read()
-            return json.loads(body.decode("utf-8"))
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as err:
+            data = _decode_json_object(body)
+            if data is None:
+                raise RuntimeError("接口没有返回 JSON")
+            return data
+        except urllib.error.HTTPError as err:
+            body = b""
+            try:
+                body = err.read()
+            except Exception:
+                pass
+            data = _decode_json_object(body)
+            if data is not None:
+                return data
+            snippet = body.decode("utf-8", "replace")[:80]
+            if err.code == 403 and ("Just a moment" in snippet or "cloudflare" in snippet.lower()):
+                last_err = RuntimeError(f"HTTP 403 Cloudflare 拦截: {url}")
+            else:
+                last_err = RuntimeError(f"HTTP {err.code}: {url}")
+            if err.code in {401, 403} or attempt >= 2:
+                break
+            time.sleep(0.6 * (attempt + 1))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError) as err:
             last_err = err
             time.sleep(0.6 * (attempt + 1))
     raise RuntimeError(f"请求失败: {url} ({last_err})")
@@ -737,30 +776,20 @@ def _formats_from_media(media: dict) -> list[VideoFormat]:
     return out
 
 
-def fetch_tweet_videos(tweet_id: str) -> list[TweetVideo]:
-    last_err = "未知错误"
-    data: Optional[dict] = None
-    for tmpl in API_ENDPOINTS:
-        url = tmpl.format(id=tweet_id)
-        try:
-            payload = http_get_json(url)
-        except RuntimeError as err:
-            last_err = str(err)
-            continue
-        code = payload.get("code")
-        tweet = payload.get("tweet") or payload
-        if code not in (None, 200) and not tweet:
-            last_err = payload.get("message") or f"HTTP {code}"
-            continue
-        if not tweet or not isinstance(tweet, dict):
-            last_err = "接口没有返回推文"
-            continue
-        data = tweet
-        break
-    if data is None:
-        raise RuntimeError(f"无法读取推文 {tweet_id}: {last_err}")
+def _tweet_from_payload(payload: dict) -> Optional[dict]:
+    tweet = payload.get("tweet") or payload.get("status")
+    if tweet is None and isinstance(payload.get("id"), (str, int)):
+        tweet = payload
+    if not isinstance(tweet, dict):
+        return None
+    kind = str(tweet.get("type") or "").lower()
+    if kind == "tombstone":
+        return None
+    return tweet
 
-    media = data.get("media") or {}
+
+def _videos_from_tweet(tweet: dict, tweet_id: str) -> list[TweetVideo]:
+    media = tweet.get("media") or {}
     items = []
     if isinstance(media, dict):
         items = media.get("videos") or [
@@ -773,28 +802,98 @@ def fetch_tweet_videos(tweet_id: str) -> list[TweetVideo]:
 
     videos: list[TweetVideo] = []
     author = (
-        (data.get("author") or {}).get("screen_name")
-        or data.get("user_name")
-        or data.get("user_screen_name")
+        (tweet.get("author") or {}).get("screen_name")
+        or tweet.get("user_name")
+        or tweet.get("user_screen_name")
         or "unknown"
     )
-    text = (data.get("text") or data.get("full_text") or "").strip()
+    text = (tweet.get("text") or tweet.get("full_text") or "").strip()
     for media_item in items:
         formats = _formats_from_media(media_item)
         if not formats:
             continue
         videos.append(
             TweetVideo(
-                tweet_id=str(data.get("id") or tweet_id),
+                tweet_id=str(tweet.get("id") or tweet_id),
                 media_id=str(media_item.get("id") or ""),
                 author=str(author),
                 text=text,
-                duration=float(media_item.get("duration") or data.get("duration") or 0),
+                duration=float(media_item.get("duration") or tweet.get("duration") or 0),
                 thumbnail=str(media_item.get("thumbnail_url") or media_item.get("thumbnail") or ""),
                 formats=formats,
             )
         )
     return videos
+
+
+def resolve_redirect_media_url(url: str, timeout: float = 25.0) -> str:
+    headers = _request_headers()
+    headers["Range"] = "bytes=0-0"
+    req = urllib.request.Request(url, headers=headers)
+    with urlopen(req, timeout=timeout) as resp:
+        final = resp.geturl() or url
+        try:
+            resp.read(64)
+        except Exception:
+            pass
+    return final
+
+
+def fetch_tweet_videos_from_direct(tweet_id: str) -> list[TweetVideo]:
+    last_err = "未知错误"
+    for tmpl in FX_DIRECT_ENDPOINTS:
+        url = tmpl.format(id=tweet_id)
+        try:
+            final = resolve_redirect_media_url(url)
+        except Exception as err:
+            last_err = str(err)
+            continue
+        if "video.twimg.com" not in final and ".mp4" not in final.lower():
+            last_err = f"直链不是视频: {final[:120]}"
+            continue
+        width, height = _dim_from_url(final)
+        return [
+            TweetVideo(
+                tweet_id=tweet_id,
+                media_id="",
+                author="unknown",
+                text="",
+                duration=0,
+                thumbnail="",
+                formats=[VideoFormat(url=final, width=width, height=height, container="mp4")],
+            )
+        ]
+    raise RuntimeError(last_err)
+
+
+def fetch_tweet_videos(tweet_id: str) -> list[TweetVideo]:
+    last_err = "未知错误"
+    for round_i in range(3):
+        for tmpl in API_ENDPOINTS:
+            url = tmpl.format(id=tweet_id)
+            try:
+                payload = http_get_json(url)
+            except RuntimeError as err:
+                last_err = str(err)
+                continue
+            tweet = _tweet_from_payload(payload)
+            if tweet is None:
+                last_err = (
+                    payload.get("message")
+                    or ((payload.get("status") or {}) if isinstance(payload.get("status"), dict) else {}).get("message")
+                    or payload.get("reason")
+                    or f"HTTP {payload.get('code') or 'unknown'}"
+                )
+                continue
+            videos = _videos_from_tweet(tweet, tweet_id)
+            if videos:
+                return videos
+            last_err = "这条帖没有视频"
+        time.sleep(0.4 * (round_i + 1))
+    try:
+        return fetch_tweet_videos_from_direct(tweet_id)
+    except Exception as err:
+        raise RuntimeError(f"无法读取推文 {tweet_id}: {last_err}；直链回退也失败（{err}）") from err
 
 
 def pick_format(video: TweetVideo, quality: str) -> VideoFormat:
@@ -1129,6 +1228,27 @@ def http_get_bytes_fallback(url: str, referer: str = "", timeout: float = 30.0) 
             raise RuntimeError(f"{direct_err}；代理也失败：{proxy_err}") from proxy_err
 
 
+def _haijiao_host_key(url: str) -> str:
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _haijiao_pow_cookie(html: bytes) -> Optional[str]:
+    text = html.decode("utf-8", "replace")
+    if "hjv=" not in text:
+        return None
+    m = re.search(r'var\s+c\s*=\s*"([0-9a-f]+)"', text)
+    if not m:
+        return None
+    challenge = m.group(1)
+    prefix = b"000"
+    for n in range(50_000_000):
+        digest = hashlib.sha256(f"{challenge}:{n}".encode()).hexdigest()
+        if digest.startswith("000"):
+            return str(n)
+    return None
+
+
 def _browser_get_bytes(
     url: str,
     referer: str = "",
@@ -1146,6 +1266,10 @@ def _browser_get_bytes(
         parsed = urllib.parse.urlparse(referer)
         if parsed.scheme and parsed.netloc:
             headers["Origin"] = f"{parsed.scheme}://{parsed.netloc}"
+    host_key = _haijiao_host_key(url)
+    with _haijiao_cookie_lock:
+        hjv = _haijiao_hjv.get(host_key, "")
+    cookies = {"hjv": hjv} if hjv else None
     for impersonate in BROWSER_IMPERSONATES:
         try:
             resp = curl_requests.get(
@@ -1154,18 +1278,40 @@ def _browser_get_bytes(
                 headers=headers,
                 timeout=timeout,
                 proxies=proxies,
+                cookies=cookies,
                 allow_redirects=True,
             )
         except Exception as err:
             last_err = err
             continue
+        data = resp.content or b""
         if resp.status_code == 403:
+            token = _haijiao_pow_cookie(data)
+            if token:
+                with _haijiao_cookie_lock:
+                    _haijiao_hjv[host_key] = token
+                cookies = {"hjv": token}
+                try:
+                    resp = curl_requests.get(
+                        url,
+                        impersonate=impersonate,
+                        headers=headers,
+                        timeout=timeout,
+                        proxies=proxies,
+                        cookies=cookies,
+                        allow_redirects=True,
+                    )
+                except Exception as err:
+                    last_err = err
+                    continue
+                data = resp.content or b""
+                if resp.status_code < 400 and data:
+                    return data
             last_err = RuntimeError(f"HTTP 403 ({impersonate})")
             continue
         if resp.status_code >= 400:
             last_err = RuntimeError(f"HTTP {resp.status_code}")
             continue
-        data = resp.content or b""
         if data:
             return data
         last_err = RuntimeError("空响应")
@@ -1818,6 +1964,8 @@ def parse_archive_page(page_url: str, html: str) -> list[dict]:
             }
         )
     if not players:
+        if "paid-video-lock" in html:
+            raise RuntimeError("这是付费帖，播放器被锁，没登录付费下不到")
         raise RuntimeError("页面里没有可解析的播放器地址")
     items = []
     for i, player in enumerate(players, 1):
