@@ -90,6 +90,11 @@ ARCHIVES_URL_RE = re.compile(
     r"(?:https?://)?(?:www\.)?([a-zA-Z0-9.-]+)/archives/(\d+)/?",
     re.I,
 )
+HAIJIAO_AUTHOR_RE = re.compile(
+    r"(?:https?://)?((?:www\.)?[a-zA-Z0-9.-]+)/author/(\d+)"
+    r"(?:/(hot|new))?(?:/page/(\d+))?/?",
+    re.I,
+)
 HAIJIAO_HOST_RE = re.compile(
     r"(?:^|\.)(?:hjw\d+|hjwang\d+|haijiao(?:wang)?|haijw)\.(?:com|cc|net|app)$",
     re.I,
@@ -465,6 +470,25 @@ def is_archives_url(value: str) -> bool:
     return bool(ARCHIVES_URL_RE.search(value or ""))
 
 
+def is_haijiao_author_url(value: str) -> bool:
+    m = HAIJIAO_AUTHOR_RE.search(value or "")
+    return bool(m and is_haijiao_host(m.group(1)))
+
+
+def normalize_haijiao_author_url(value: str) -> str:
+    m = HAIJIAO_AUTHOR_RE.search(value or "")
+    if not m:
+        raise RuntimeError("不是海角作者页")
+    host = (m.group(1) or "").strip().lower()
+    author_id = m.group(2)
+    sort = (m.group(3) or "new").lower()
+    page = m.group(4)
+    path = f"https://{host}/author/{author_id}/{sort}/"
+    if page and int(page) > 1:
+        path += f"page/{int(page)}/"
+    return path
+
+
 def is_haijiao_host(host: str) -> bool:
     host = (host or "").strip().lower()
     if host.startswith("www."):
@@ -580,7 +604,7 @@ def eve568_search_folder_name(page_url: str) -> str:
 
 def eve568_keyword_search_url(keyword: str) -> str:
     keyword = (keyword or "").strip()
-    origin = eve568_origin() or "http://pk.eve568.com"
+    origin = eve568_origin() or "https://pk.eve568.com"
     return f"{origin.rstrip('/')}/v/search?keyword={urllib.parse.quote(keyword)}"
 
 
@@ -628,6 +652,9 @@ def extract_all_inputs(text: str) -> list[str]:
         add(normalize_huangguo_search_url(m.group(0)))
     for m in HUANGGUO_VIDEO_RE.finditer(text or ""):
         add(normalize_huangguo_video_url(m.group(0)))
+    for m in HAIJIAO_AUTHOR_RE.finditer(text or ""):
+        if is_haijiao_host(m.group(1)):
+            add(normalize_haijiao_author_url(m.group(0)))
     for m in ARCHIVES_URL_RE.finditer(text or ""):
         page = normalize_archives_url(m.group(1), m.group(2))
         if is_huangguo_url(page):
@@ -1092,6 +1119,36 @@ def file_complete(dest: Path, url: str = "") -> bool:
     except Exception:
         pass
     return dest.exists() and dest.stat().st_size > 0
+
+
+def download_image_url(
+    url: str,
+    dest: Path,
+    referer: str = "",
+    on_progress: Optional[ProgressCb] = None,
+    should_cancel: Optional[CancelFn] = None,
+) -> None:
+    """Save a post image. Haijiao and Huangguo CDNs return AES-encrypted JPEG bytes."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    partial = dest.with_suffix(dest.suffix + ".part")
+    if partial.exists():
+        partial.unlink()
+    data = http_get_bytes_fallback(url, referer=referer or url)
+    if should_cancel and should_cancel():
+        raise Cancelled()
+    if not data:
+        raise RuntimeError("图片是空的")
+    try:
+        plain = decrypt_huangguo_image(data)
+    except Exception:
+        if data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:4] == b"RIFF":
+            plain = data
+        else:
+            raise RuntimeError("图片解密后不是 JPEG")
+    partial.write_bytes(plain)
+    partial.replace(dest)
+    if on_progress:
+        on_progress(len(plain), len(plain), 0)
 
 
 def download_url(
@@ -1966,6 +2023,23 @@ def parse_archive_page(page_url: str, html: str) -> list[dict]:
     if not players:
         if "paid-video-lock" in html:
             raise RuntimeError("这是付费帖，播放器被锁，没登录付费下不到")
+        images = _archive_body_images(html)
+        if images:
+            return [
+                {
+                    "archive_id": archive_id,
+                    "page_url": page_url,
+                    "author": author,
+                    "title": title,
+                    "text": desc or title,
+                    "thumbnail": images[0],
+                    "m3u8": "",
+                    "alts": [],
+                    "images": images,
+                    "index": 1,
+                    "total": 1,
+                }
+            ]
         raise RuntimeError("页面里没有可解析的播放器地址")
     items = []
     for i, player in enumerate(players, 1):
@@ -1984,6 +2058,114 @@ def parse_archive_page(page_url: str, html: str) -> list[dict]:
             }
         )
     return items
+
+
+def _archive_body_images(html: str) -> list[str]:
+    """Photos inside the post body, in page order. Sidebars and recommend cards stay out."""
+    start = (html or "").find('class="text text-content"')
+    if start < 0:
+        start = (html or "").find("text-content")
+    if start < 0:
+        return []
+    end = html.find("recommend-container", start)
+    block = html[start:end if end > start else None]
+    urls: list[str] = []
+    seen: set[str] = set()
+    for raw in re.findall(r'z-image-loader-url="(https?://[^"]+)"', block, re.I):
+        url = raw.strip().strip("`")
+        if not url or url in seen or "social-default" in url:
+            continue
+        seen.add(url)
+        urls.append(url)
+    return urls
+
+
+def archive_image_filename(item: dict, index: int, url: str) -> str:
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    if ext not in {".jpg", ".jpeg", ".png", ".webp", ".gif"}:
+        ext = ".jpg"
+    author = safe_filename(item.get("author") or "heiliao")
+    archive_id = str(item.get("archive_id") or "post")
+    return f"{author}-{archive_id}-img{index:02d}{ext}"
+
+
+def _haijiao_author_page_url(host: str, author_id: str, sort: str, page: int) -> str:
+    base = f"https://{host}/author/{author_id}/{sort}/"
+    if page > 1:
+        return f"{base}page/{page}/"
+    return base
+
+
+def _haijiao_author_last_page(html: str) -> int:
+    """Highest page number on the pager. Page 1 links the last page as #total."""
+    nav = re.search(r'id="van-pagination"[\s\S]*?</nav>', html or "", re.I)
+    block = nav.group(0) if nav else (html or "")
+    nums = [int(n) for n in re.findall(r"/page/(\d+)/", block)]
+    label = re.search(
+        r'van-pagination__item--page[^"]*"[^>]*>\s*<a[^>]*>\s*(\d+)\s*</a>',
+        block,
+    )
+    if label:
+        nums.append(int(label.group(1)))
+    return max(nums) if nums else 1
+
+
+def _haijiao_author_posts(html: str) -> list[tuple[str, str]]:
+    """Posts in the author feed only, newest first as the page lists them."""
+    start = (html or "").find('class="meritvideo-list"')
+    if start < 0:
+        return []
+    end = html.find("van-pagination", start)
+    block = html[start:end if end > start else None]
+    posts: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for archive_id, title in re.findall(r'<a href="/archives/(\d+)/" title="([^"]*)"', block):
+        if archive_id in seen:
+            continue
+        seen.add(archive_id)
+        posts.append((archive_id, html_lib.unescape(title).strip()))
+    return posts
+
+
+def expand_haijiao_author_jobs(page_url: str) -> list[tuple[str, str]]:
+    """Every video on an author page, oldest page first so the queue stays chronological.
+
+    The site lists newest posts on page 1. Walk the last page back to page 1, and
+    inside each page take the bottom (older) posts before the top.
+    """
+    m = HAIJIAO_AUTHOR_RE.search(page_url or "")
+    if not m or not is_haijiao_host(m.group(1)):
+        raise RuntimeError("不是海角作者页")
+    host = (m.group(1) or "").strip().lower()
+    author_id = m.group(2)
+    sort = (m.group(3) or "new").lower()
+    # A pasted /page/N/ is still the whole author. The number is just whichever page was open.
+    first_url = _haijiao_author_page_url(host, author_id, sort, 1)
+    html = fetch_html_bytes(first_url, referer=first_url).decode("utf-8", "replace")
+    last_page = _haijiao_author_last_page(html)
+    pages = list(range(last_page, 0, -1))
+    folder = ""
+    name = _text_from_html(html, r"screenName['\"][^>]*>([^<]+)") or _text_from_html(
+        html, r'class="blogger-name-text"[^>]*>([^<]+)'
+    )
+    if name:
+        folder = safe_filename(name)
+    jobs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for page in pages:
+        page_html = html if page == 1 else ""
+        if not page_html:
+            url = _haijiao_author_page_url(host, author_id, sort, page)
+            page_html = fetch_html_bytes(url, referer=url).decode("utf-8", "replace")
+        posts = _haijiao_author_posts(page_html)
+        for archive_id, _title in reversed(posts):
+            if archive_id in seen:
+                continue
+            seen.add(archive_id)
+            jobs.append((f"https://{host}/archives/{archive_id}/", folder))
+    if not jobs:
+        raise RuntimeError("作者页里没有视频帖")
+    return jobs
 
 
 def _looks_like_archive_html(html: str) -> bool:
@@ -2701,6 +2883,25 @@ def prepare_archive_downloads(
     videos = fetch_archive_videos(page_url)
     prepared: list[PreparedDownload] = []
     for item in videos:
+        images = [u for u in (item.get("images") or []) if u]
+        if images and not str(item.get("m3u8") or "").strip():
+            for index, image_url in enumerate(images, 1):
+                dest = out_dir / archive_image_filename(item, index, image_url)
+                prepared.append(
+                    PreparedDownload(
+                        tweet_id=str(item.get("archive_id") or ""),
+                        media_id=f"img{index}",
+                        author=str(item.get("author") or "heiliao"),
+                        text=str(item.get("text") or item.get("title") or ""),
+                        duration=0,
+                        thumbnail=str(item.get("thumbnail") or image_url),
+                        fmt=VideoFormat(url=image_url, container="image"),
+                        dest=dest,
+                        source=str(item.get("page_url") or page_url),
+                        skipped=bool(skip_existing and dest.exists() and dest.stat().st_size > 0),
+                    )
+                )
+            continue
         duration = 0.0
         height = 0
         width = 0
@@ -2753,6 +2954,8 @@ def prepare_archive_downloads(
 
 def refresh_archive_prepared(prepared: PreparedDownload) -> PreparedDownload:
     """Re-read the archives page so HLS auth_key is still valid."""
+    if (prepared.fmt.container or "") == "image":
+        return prepared
     if is_huangguo_url(prepared.source):
         try:
             index = int(prepared.media_id or "1") - 1
@@ -2793,8 +2996,14 @@ def process_archive(page_url: str, out_dir: Path, info_only: bool, skip_existing
         if item.skipped:
             say(f"已存在，跳过  {item.dest.name}")
             continue
-        say(f"↓ {item.author}  {item.tweet_id}  HLS  -> {item.dest.name}")
+        kind = "图片" if (item.fmt.container or "") == "image" else "HLS"
+        say(f"↓ {item.author}  {item.tweet_id}  {kind}  -> {item.dest.name}")
         try:
+            if (item.fmt.container or "") == "image":
+                download_image_url(item.fmt.url, item.dest, referer=item.source)
+                size_mb = item.dest.stat().st_size / 1048576
+                say(f"✓ {item.dest}  {size_mb:.1f} MB")
+                continue
             item = refresh_archive_prepared(item)
             refresh = None
             if is_huangguo_url(item.source):
@@ -2876,13 +3085,20 @@ def eve568_creds() -> dict[str, str]:
 
 def eve568_origin(page_url: str = "") -> str:
     creds = eve568_creds()
-    if creds.get("origin"):
-        return creds["origin"]
+    origin = (creds.get("origin") or "").strip()
+    if origin:
+        parsed = urllib.parse.urlparse(origin)
+        host = (parsed.hostname or "").lower()
+        # The portal answers 308 on http and only serves the API on https.
+        if is_eve568_host(host) and (parsed.scheme or "http") == "http":
+            origin = "https://" + parsed.netloc
+        return origin.rstrip("/")
     parsed = urllib.parse.urlparse(page_url or "")
     host = parsed.netloc
     if host:
-        return f"{parsed.scheme or 'http'}://{host}"
-    return "http://pk.eve568.com"
+        scheme = "https" if is_eve568_host(parsed.hostname or "") else (parsed.scheme or "http")
+        return f"{scheme}://{host}"
+    return "https://pk.eve568.com"
 
 
 def eve568_api(origin: str, path: str) -> str:
@@ -2922,6 +3138,18 @@ def http_request_json(
         with urlopen(req, timeout=timeout) as resp:
             body = resp.read()
     except urllib.error.HTTPError as err:
+        # eve568 moved the portal from http to https with a permanent redirect.
+        if err.code in {301, 302, 307, 308}:
+            loc = err.headers.get("Location") if err.headers else ""
+            target = urllib.parse.urljoin(url, loc or "")
+            if target and target != url:
+                return http_request_json(
+                    target,
+                    method=method,
+                    payload=payload,
+                    headers=headers,
+                    timeout=timeout,
+                )
         body = err.read() if err.fp else b""
         text = body.decode("utf-8", "replace")[:240]
         raise RuntimeError(f"HTTP {err.code}: {text or url}") from err
@@ -3514,6 +3742,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         eprint("\n示例: xdl.py https://x.com/user/status/123")
         eprint("      xdl.py https://example.com/archives/115738/")
         eprint("      xdl.py --proxy http://127.0.0.1:7890 https://www.hjw01.com/archives/193648/")
+        eprint("      xdl.py --proxy http://127.0.0.1:7890 https://www.hjw01.com/author/104/new/")
         eprint("      xdl.py --proxy http://127.0.0.1:7890 https://huangguoai.com/archives/1211/")
         eprint("      xdl.py --proxy http://127.0.0.1:7890 https://huangguoai.com/video/2833")
         eprint("      xdl.py 'http://pk.eve568.com/v?u=...&n=...&s=...' http://pk.eve568.com/v/adult-long-video/play/ID")
@@ -3588,6 +3817,17 @@ def main(argv: Optional[list[str]] = None) -> int:
                     info_only=args.info,
                     skip_existing=not args.no_skip,
                 )
+                continue
+            if item.startswith("http") and is_haijiao_author_url(item):
+                pairs = expand_haijiao_author_jobs(item)
+                say(f"作者页 {len(pairs)} 条，从最旧的一页开始")
+                for archive_url, _folder in pairs:
+                    errors += process_archive(
+                        archive_url,
+                        out_dir=out_dir / _folder if _folder else out_dir,
+                        info_only=args.info,
+                        skip_existing=not args.no_skip,
+                    )
                 continue
             if item.startswith("http") and is_archives_url(item):
                 errors += process_archive(

@@ -1039,8 +1039,10 @@ def scan_library() -> list[dict[str, Any]]:
     saved = {item.get("filename"): item for item in load_library() if item.get("filename")}
     found: list[dict[str, Any]] = []
     seen = set()
-    videos = list(folder.glob("*.mp4"))
-    videos.extend(folder.glob("*/*.mp4"))
+    videos: list[Path] = []
+    for pattern in ("*.mp4", "*.jpg", "*.jpeg", "*.png", "*.webp", "*.gif"):
+        videos.extend(folder.glob(pattern))
+        videos.extend(folder.glob(f"*/*{pattern[1:]}"))
     for path in sorted(videos, key=lambda p: p.stat().st_mtime, reverse=True):
         if path.name.startswith("."):
             continue
@@ -1385,7 +1387,7 @@ def run_one(job: dict[str, Any]) -> None:
             except ValueError:
                 episode = 1
             prepared.fmt.url = xdl.refresh_huangguo_episode_url(prepared.source, episode)
-        elif xdl.is_archives_url(prepared.source):
+        elif xdl.is_archives_url(prepared.source) and (prepared.fmt.container or "") != "image":
             update_job(job_id, stage="刷新播放地址")
             prepared = xdl.refresh_archive_prepared(prepared)
         if xdl.is_eve568_play_url(prepared.source):
@@ -1420,6 +1422,14 @@ def run_one(job: dict[str, Any]) -> None:
                     should_cancel=lambda: job_cancelled(job_id),
                     referer=prepared.source,
                     refresh_url=lambda src=prepared.source: xdl.refresh_eve568_media_url(src),
+                )
+            elif (prepared.fmt.container or "") == "image":
+                xdl.download_image_url(
+                    prepared.fmt.url,
+                    prepared.dest,
+                    referer=prepared.source,
+                    on_progress=on_progress,
+                    should_cancel=lambda: job_cancelled(job_id),
                 )
             elif xdl.is_hls_url(prepared.fmt.url):
                 refresh = None
@@ -1642,6 +1652,8 @@ def enqueue(
             raise ValueError("黄果搜索/分类/榜单页请在界面里勾选剧集后再下载")
         if item.startswith("http") and xdl.is_eve568_search_url(item):
             batch = xdl.expand_eve568_search_jobs(item)
+        elif item.startswith("http") and xdl.is_haijiao_author_url(item):
+            batch = xdl.expand_haijiao_author_jobs(item)
         elif item.startswith("http") and xdl.is_huangguo_video_url(item):
             batch = xdl.expand_huangguo_video_jobs(item)
         for url, subdir in batch:
@@ -1649,7 +1661,7 @@ def enqueue(
                 seen.add(url)
                 expanded.append((url, subdir))
     if not expanded:
-        raise ValueError("没有识别到推文链接、ID、archives、黄果短剧、eve568 链接或搜索关键词")
+        raise ValueError("没有识别到推文链接、ID、archives、海角作者页、黄果短剧、eve568 链接或搜索关键词")
     created = [
         new_job(url, quality, subdir=subdir, baidu=bool(baidu))
         for url, subdir in expanded

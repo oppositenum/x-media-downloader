@@ -196,7 +196,9 @@ function renderJobs() {
     const canCancel = ["queued", "resolving", "downloading"].includes(job.status);
     const baiduNote = job.baidu ? `<span class="job-baidu">网盘：${escapeHtml(job.baidu_dest || "/AI 漫剧/" + (job.subdir || ""))}</span>` : "";
     const canRetry = job.status === "error";
-    const canPlay = ["done", "skipped"].includes(job.status) && job.filename;
+    const isImage = /\.(jpe?g|png|webp|gif)$/i.test(job.filename || "");
+    const canPlay = ["done", "skipped"].includes(job.status) && job.filename && !isImage;
+    const canOpen = ["done", "skipped"].includes(job.status) && job.filename;
     el.innerHTML = `
       <div class="job-top">
         <div>
@@ -210,6 +212,7 @@ function renderJobs() {
         <span>${jobFoot(job)}${baiduNote ? "  ·  " + baiduNote : ""}</span>
         <div class="job-actions">
           ${canPlay ? `<button class="ghost" data-play="${escapeAttr(job.filename)}">播放</button>` : ""}
+          ${canOpen && isImage ? `<button class="ghost" data-open="${escapeAttr(job.filename)}">访达</button>` : ""}
           ${canRetry ? `<button class="ghost" data-retry="${job.id}">重试</button>` : ""}
           ${canCancel ? `<button class="ghost" data-cancel="${job.id}">取消</button>` : ""}
         </div>
@@ -324,21 +327,24 @@ function renderLibrary() {
   for (const item of items) {
     const el = document.createElement("article");
     el.className = "card";
+    const isImage = /\.(jpe?g|png|webp|gif)$/i.test(item.filename || "");
     const thumb = item.thumb
       ? `<img alt="" src="${escapeAttr(item.thumb)}" />`
-      : "";
+      : isImage
+        ? `<img alt="" src="${escapeAttr(`/media/${item.filename.split("/").map(encodeURIComponent).join("/")}`)}" />`
+        : "";
     el.innerHTML = `
-      <div class="thumb" data-play="${escapeAttr(item.filename)}">
+      <div class="thumb" ${isImage ? `data-open="${escapeAttr(item.filename)}"` : `data-play="${escapeAttr(item.filename)}"`}>
         ${thumb}
-        <span class="play-dot"></span>
-        <span class="chip">${escapeHtml(fmtDur(item.duration) || item.quality || "视频")}</span>
+        ${isImage ? "" : `<span class="play-dot"></span>`}
+        <span class="chip">${escapeHtml(isImage ? "图片" : fmtDur(item.duration) || item.quality || "视频")}</span>
       </div>
       <div class="card-body">
         <strong>@${escapeHtml(item.author || "unknown")}</strong>
         <p>${escapeHtml(preview(item.text) || item.filename)}</p>
       </div>
       <div class="card-foot">
-        <button class="ghost" data-play="${escapeAttr(item.filename)}">播放</button>
+        ${isImage ? "" : `<button class="ghost" data-play="${escapeAttr(item.filename)}">播放</button>`}
         <button class="ghost" data-open="${escapeAttr(item.filename)}">访达</button>
         <button class="ghost" data-del="${escapeAttr(item.filename)}">删除</button>
       </div>
@@ -626,6 +632,7 @@ function pasteDownloadKind(text) {
   const raw = text || "";
   if (/huangguoai\.com\/video\//i.test(raw)) return "huangguo";
   if (/eve568\.com\//i.test(raw)) return "eve568";
+  if (/\/author\/\d+\//i.test(raw)) return "haijiao-author";
   return "other";
 }
 
@@ -643,10 +650,17 @@ function askBaiduUpload(opts) {
         "每集下载完成后自动上传到 /AI 漫剧/剧名/，网盘里已有且大小一致的会跳过。追剧任务传完会删掉本机这一集。";
     }
   } else {
-    countEl.textContent = count > 1 ? `即将下载 ${count} 条。` : "即将开始下载。";
+    countEl.textContent =
+      kind === "haijiao-author"
+        ? "海角作者页会从最后一页往前抓，按发布时间排队。"
+        : count > 1
+          ? `即将下载 ${count} 条。`
+          : "即将开始下载。";
     if (detailEl) {
       detailEl.textContent =
-        "下载完成后可上传到百度网盘（推文按作者分目录）。网盘里已有且大小一致的会跳过。本机文件会留在片库。";
+        kind === "haijiao-author"
+          ? "先下最旧的一页，再往新的翻。下载完成后可上传到百度网盘（按作者分目录）。网盘里已有且大小一致的会跳过。本机文件会留在片库。"
+          : "下载完成后可上传到百度网盘（推文按作者分目录）。网盘里已有且大小一致的会跳过。本机文件会留在片库。";
     }
   }
   const account = $("baiduDialogAccount");
